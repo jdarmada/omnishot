@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from elasticsearch import NotFoundError
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -38,7 +39,7 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib.chunk_video import chunk_video  # noqa: E402
+from lib.chunk_video import CHUNKING_VERSION, chunk_video  # noqa: E402
 from lib.embed_jina import EmbedConfig, JinaClient  # noqa: E402
 from lib.index_elastic import (  # noqa: E402
     ChunkDoc,
@@ -47,6 +48,7 @@ from lib.index_elastic import (  # noqa: E402
     es_client,
     knn_search,
 )
+from lib.ingest_logging import window_description, window_summary  # noqa: E402
 from lib.video_proxy import make_video_input  # noqa: E402
 
 load_dotenv(ROOT / ".env")
@@ -55,6 +57,7 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s"
 )
 logger = logging.getLogger("omnishot")
+logger.setLevel(os.environ.get("OMNISHOT_LOG_LEVEL", "INFO").upper())
 
 CHUNKS_DIR = Path(os.environ.get("CHUNKS_DIR", "./chunks")).resolve()
 INDEX = os.environ.get("BROLL_INDEX", "broll")
@@ -153,7 +156,7 @@ def _save_manifest(m: dict) -> None:
 
 def _clip_key(p: Path) -> str:
     st = p.stat()
-    return f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
+    return f"{p.name}:{st.st_size}:{st.st_mtime_ns}"
 
 
 # ---------------------------------------------------------------------------
@@ -210,16 +213,21 @@ def _ingest_clip(clip: Path, watch_dir: Path, manifest: dict) -> None:
     docs = []
     cache_dirty = False
     for c in chunks:
+        description = window_description(c)
         vec = _embed_cache.get(c.chunk_id)
         if vec is None:
             try:
                 inp = make_video_input(c.path)
+                logger.debug("%s · %s · proxy ready", clip.name, description)
                 [vec] = jina.embed([inp], task="retrieval.passage", config=_cfg)
+                logger.debug("%s · %s · embedding ready", clip.name, description)
                 _embed_cache[c.chunk_id] = vec
                 cache_dirty = True
             except Exception as e:
-                logger.warning("embed failed for %s: %s", c.chunk_id, e)
+                logger.warning("%s · %s · embedding failed · retry pending: %s", clip.name, description, e)
                 continue
+        else:
+            logger.debug("%s · %s · embedding cached", clip.name, description)
         docs.append(
             ChunkDoc(
                 chunk_id=c.chunk_id,
@@ -228,7 +236,7 @@ def _ingest_clip(clip: Path, watch_dir: Path, manifest: dict) -> None:
                 start_sec=c.start_sec,
                 end_sec=c.end_sec,
                 duration=c.duration,
-                strategy="scene",
+                strategy=c.strategy,
                 uploaded_at=time.strftime("%Y-%m-%d"),
                 uploader="library",
                 tags=[],
@@ -238,30 +246,47 @@ def _ingest_clip(clip: Path, watch_dir: Path, manifest: dict) -> None:
         )
     if cache_dirty:
         _save_embed_cache()
-    if docs:
-        bulk_index(es, INDEX, docs)
-        es.indices.refresh(index=INDEX)
+    if not docs or len(docs) != len(chunks):
+        logger.warning("%s: incomplete embeddings; leaving clip queued for retry", clip.name)
+        return
     key = _watch_key(clip, watch_dir)
+    # Track all candidate IDs before the request: a failed bulk can still commit some documents.
     manifest[key] = {
         "key": _clip_key(clip),
+        "chunking_version": f"{CHUNKING_VERSION}:pending",
         "source": str(clip),
         "chunk_ids": [d.chunk_id for d in docs],
         "chunk_paths": {d.chunk_id: d.path for d in docs},
     }
     _save_manifest(manifest)
-    log_event(f"{key} → {len(docs)} scenes indexed, searchable")
-    logger.info("%s: %d chunks indexed", key, len(docs))
+    if bulk_index(es, INDEX, docs) != len(docs):
+        logger.warning("%s: incomplete indexing; leaving clip queued for retry", clip.name)
+        return
+    es.indices.refresh(index=INDEX)
+    manifest[key] = {
+        "key": _clip_key(clip),
+        "chunking_version": CHUNKING_VERSION,
+        "source": str(clip),
+        "chunk_ids": [d.chunk_id for d in docs],
+        "chunk_paths": {d.chunk_id: d.path for d in docs},
+    }
+    _save_manifest(manifest)
+    for c in chunks:
+        logger.debug("%s · %s · indexed", clip.name, window_description(c))
+    summary = f"{key} → {window_summary(chunks)} · searchable"
+    log_event(summary)
+    logger.info("%s", summary)
 
 
 def _remove_clip(name: str, manifest: dict, quiet: bool = False) -> None:
-    entry = manifest.pop(name, None)
+    entry = manifest.get(name)
     if not entry:
         return
     cache_dirty = False
     for cid in entry["chunk_ids"]:
         try:
             es.delete(index=INDEX, id=cid)
-        except Exception:
+        except NotFoundError:
             pass
         p = Path(entry["chunk_paths"].get(cid, ""))
         if p.exists() and CHUNKS_DIR in p.resolve().parents:
@@ -273,6 +298,7 @@ def _remove_clip(name: str, manifest: dict, quiet: bool = False) -> None:
             cache_dirty = True
     if cache_dirty:
         _save_embed_cache()
+    manifest.pop(name, None)
     try:
         es.indices.refresh(index=INDEX)
     except Exception:
@@ -319,6 +345,10 @@ def _reconcile_manifest(manifest: dict) -> None:
     deployment (local ↔ cloud ↔ serverless): missing clips re-index
     automatically, using cached embeddings.
     """
+    # Remove legacy windows before reconciliation can discard their document IDs.
+    for name in list(manifest):
+        if manifest[name].get("chunking_version") != CHUNKING_VERSION:
+            _remove_clip(name, manifest, quiet=True)
     all_ids = [cid for e in manifest.values() for cid in e["chunk_ids"]]
     if not all_ids:
         return
@@ -428,7 +458,8 @@ def watcher() -> None:
             to_ingest: list[tuple[str, Path]] = []
             for name, p in on_disk.items():
                 known = manifest.get(name)
-                if known and known["key"] == _clip_key(p):
+                if (known and known["key"] == _clip_key(p)
+                        and known.get("chunking_version") == CHUNKING_VERSION):
                     continue
                 size = p.stat().st_size
                 if pending_sizes.get(name) != size:
