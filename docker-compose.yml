@@ -24,6 +24,7 @@ services:
       - ES_URL=http://elasticsearch:9200
       - WATCH_DIR=/data/clips
       - CHUNKS_DIR=/data/chunks
+      - OMNISHOT_LOG_LEVEL=${OMNISHOT_LOG_LEVEL:-INFO}
     volumes:
       - ./clips:/data/clips
       - ./chunks:/data/chunks

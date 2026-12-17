@@ -9,11 +9,9 @@ Python FastAPI backend + TypeScript (Vite) frontend. Embeddings via [jina-embedd
 
 ## Architecture
 
-<img width="1044" height="401" alt="Screenshot 2026-07-30 at 10 25 07 AM" src="https://github.com/user-attachments/assets/eb7bb7b5-1b5b-416d-9490-172aba6a6733" />
-
+![Architecture](https://github.com/user-attachments/assets/eb7bb7b5-1b5b-416d-9490-172aba6a6733)
 
 ## Quick start (Docker)
-
 
 ```bash
 git clone https://github.com/jdarmada/omnishot
@@ -22,13 +20,13 @@ cp .env.example .env      # set JINA_API_KEY (free key at jina.ai)
 docker compose up -d
 ```
 
-Open **http://localhost:8001** and drop video files into `./clips`.
+Open <http://localhost:8001> and drop video files into `./clips`.
 
 > Docker mode watches the mounted `./clips` folder. The native folder picker
 > and Reveal button need the backend running directly on your machine — see
 > [Run the app](#run-the-app) below for the local setup.
 
-```
+```text
 omnishot/
 ├── backend/
 │   ├── app.py              # FastAPI: library watch + search APIs
@@ -43,10 +41,10 @@ omnishot/
 └── .env.example
 ```
 
-**Layout of data**
+## Data Layout
 
 | What | Where | Who owns it |
-|---|---|---|
+|------|-------|-------------|
 | Source videos (your library) | Any folder you link | You — add/delete in Finder |
 | Scene chunks + embeddings | `./chunks` + Elasticsearch | App (derived; safe to wipe) |
 | Default starter folder | `./clips` | Convenience default until you change it |
@@ -58,6 +56,7 @@ omnishot/
 - **Python 3.9+**
 - **Node.js 18+** (frontend)
 - **ffmpeg** (chunking + proxy compression)
+
   ```bash
   # macOS
   brew install ffmpeg
@@ -65,6 +64,7 @@ omnishot/
   # Ubuntu / Debian
   sudo apt-get install ffmpeg
   ```
+
 - **Docker Desktop** (recommended for local Elasticsearch)
 - A free **[Jina API key](https://jina.ai)**
 
@@ -220,7 +220,7 @@ cd frontend && npm run build && cd ..
 uvicorn backend.app:app --port 8001
 ```
 
-Then open **http://localhost:8001** (backend serves `frontend/dist`).
+Then open <http://localhost:8001> (backend serves `frontend/dist`).
 
 ---
 
@@ -354,12 +354,67 @@ Then set the same path as the library (UI or `POST /api/library`) so the watcher
 
 ## How it works
 
-```
+```text
 library folder  →  scene chunk (PySceneDetect)  →  640px proxy  →  Jina embed
                                                                 →  Elasticsearch kNN
 ```
 
 Membership follows the filesystem: files in the linked folder are searchable; files removed from it leave the corpus. Chunk files under `./chunks` are app-owned derivatives.
+
+Each detected shot now produces at most three indexed windows, each no longer
+than three seconds. Windows never overlap. Shots up to nine seconds are fully
+covered; longer shots use the first three seconds, a centered three-second
+window, and the final three seconds. Timestamps refer to these windows in the
+original video, rather than to the entire shot.
+
+- A 3-second shot produces `[0, 3]`.
+- A 6-second shot produces `[0, 3]`, `[3, 6]`.
+- A 7-second shot produces `[0, 3]`, `[3, 4]`, `[4, 7]`.
+- A 9-second shot produces `[0, 3]`, `[3, 6]`, `[6, 9]`.
+- A 12-second shot produces `[0, 3]`, `[4.5, 7.5]`, `[9, 12]`.
+
+Window files are re-encoded for accurate cuts, including cuts between source
+keyframes. Jina still receives a silent 640px proxy of each window.
+Remainders containing no source frame (possible at fractional frame rates) are
+omitted. Window IDs include the source size and modification-time fingerprint
+so edits invalidate cached embeddings, including after an interrupted import.
+
+**Existing libraries:** restart the backend to apply the new chunking strategy.
+The watcher automatically rebuilds legacy scene documents and their embeddings;
+this can require up to three times as many Jina requests for long shots. New IDs
+prevent reuse of embeddings from the previous full-shot strategy. For batch
+imports, rerun the ingest command above with the same chunks directory and index;
+obsolete documents are removed after a clip's replacement windows are indexed
+successfully. Incomplete embeddings leave the previous manifest entry intact.
+Candidate document IDs are recorded as pending before indexing, so retries and
+library removals can also clean up partially committed requests.
+
+### Ingestion logs
+
+The interface shows one compact summary per successfully indexed video: shot
+count, window count, counts by position (`full`, `start`, `middle`, `end`), and
+the total duration selected for indexing. `full` means a single window covers
+the entire short shot. Duration counts selected intervals, not proxy file sizes
+or the duration of the whole source video.
+
+At the default `INFO` level, backend and batch-import logs also show each shot's
+original timestamps, every selected window and its position, and the unselected
+duration. For example:
+
+```text
+ski.mp4 · Shot 03 · 00:24.000 → 00:36.000 · duration 12s
+ski.mp4 · Shot 03 · start · 00:24.000 → 00:27.000 · 3s
+ski.mp4 · Shot 03 · middle · 00:28.500 → 00:31.500 · 3s
+ski.mp4 · Shot 03 · end · 00:33.000 → 00:36.000 · 3s
+ski.mp4 · Shot 03 · skipped: 3s
+```
+
+Set `OMNISHOT_LOG_LEVEL=DEBUG` in `.env` to additionally trace proxy preparation,
+new or cached embeddings, and successful indexing per window. Embedding errors
+identify the window and indicate that a retry is pending. With Docker, apply
+code or configuration changes using `docker compose up -d --build app`, then
+follow output with `docker compose logs -f app`. Existing current-version clips
+are not reindexed solely to display the new logs.
 
 ---
 
@@ -389,12 +444,8 @@ cd frontend && npm run lint   # TypeScript lint
 
 ## Troubleshooting
 
-**`Connection refused` on port 9200** — Docker isn't running, or ES is still starting. Wait ~15s after `docker compose up -d`.
-
-**`compatible-with` version error** — Install an ES 9.x client: `pip install "elasticsearch>=9.0.0"`.
-
-**Backend offline in the UI** — Confirm uvicorn is on port 8001; Vite proxies `/api` there.
-
-**Change folder… does nothing** — The dialog runs on the **server** host (same machine as uvicorn). On Linux install `zenity` or `kdialog`. Cancelled dialogs are ignored.
-
-**Reveal does nothing on Linux** — Opens the parent folder via `xdg-open` (macOS uses Finder `open -R`, Windows uses Explorer `/select`).
+- **`Connection refused` on port 9200** — Docker isn't running, or ES is still starting. Wait ~15s after `docker compose up -d`.
+- **`compatible-with` version error** — Install an ES 9.x client: `pip install "elasticsearch>=9.0.0"`.
+- **Backend offline in the UI** — Confirm uvicorn is on port 8001; Vite proxies `/api` there.
+- **Change folder… does nothing** — The dialog runs on the **server** host (same machine as uvicorn). On Linux install `zenity` or `kdialog`. Cancelled dialogs are ignored.
+- **Reveal does nothing on Linux** — Opens the parent folder via `xdg-open` (macOS uses Finder `open -R`, Windows uses Explorer `/select`).
