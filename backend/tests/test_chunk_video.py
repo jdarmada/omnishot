@@ -129,6 +129,20 @@ def test_broken_chunk_files_are_extracted_again(monkeypatch, tmp_path):
     assert chunk.path.read_bytes() == good or chunking._has_video_stream(chunk.path)
 
 
+def test_progress_callback_reports_detection_then_each_chunk(monkeypatch, tmp_path):
+    monkeypatch.setattr(chunking, "detect", Mock(return_value=[(_timecode(0), _timecode(7))]))
+    monkeypatch.setattr(chunking, "_frame_rate", Mock(return_value=24.0))
+    monkeypatch.setattr(chunking, "_ffmpeg_extract", Mock())
+    source = tmp_path / "src.mp4"
+    source.write_bytes(b"x")
+    events = []
+    chunking.chunk_video(source, tmp_path / "chunks", on_progress=lambda *e: events.append(e))
+    assert events == [
+        ("detecting scenes", 0, 0), ("extracting chunks", 0, 2),
+        ("extracting chunks", 1, 2), ("extracting chunks", 2, 2),
+    ]
+
+
 def test_valid_chunk_files_are_reused(monkeypatch, tmp_path):
     monkeypatch.setattr(chunking, "detect", Mock(return_value=[(_timecode(0), _timecode(2))]))
     monkeypatch.setattr(chunking, "_frame_rate", Mock(return_value=24.0))

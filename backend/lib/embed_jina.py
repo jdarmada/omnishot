@@ -8,6 +8,7 @@ for search queries and task=retrieval.passage for indexed chunks.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,13 +40,20 @@ class JinaClient:
                 "your key (free tier at https://jina.ai)."
             )
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            }
-        )
+        self._local = threading.local()  # one Session per thread: Session isn't documented thread-safe
+
+    @property
+    def session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._local.session = requests.Session()
+            session.headers.update(
+                {
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                }
+            )
+        return session
 
     def embed(
         self,
@@ -75,9 +83,19 @@ class JinaClient:
                     and e.response.status_code in (429, 500, 502, 503)
                     and attempt < retries - 1
                 ):
-                    time.sleep(2**attempt)
+                    time.sleep(self._wait(e.response, attempt))
                     continue
                 raise
+
+    @staticmethod
+    def _wait(response: requests.Response, attempt: int) -> float:
+        """Pause before a retry: the server's ``Retry-After`` on a 429, else 1 s, 2 s, 4 s…"""
+        if response.status_code == 429:
+            try:
+                return min(float(response.headers.get("Retry-After", "")), 30.0)
+            except ValueError:
+                return 5.0 * (attempt + 1)  # rate limited without a hint: back off harder
+        return 2**attempt
 
     @staticmethod
     def _normalize(item: dict | str) -> dict:

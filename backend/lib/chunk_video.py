@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -51,8 +52,14 @@ def chunk_video(
     video_path: Path,
     out_dir: Path,
     min_scene_len_sec: float = 1.5,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> list[Chunk]:
-    """Write up to ``MAX_WINDOWS`` representative windows per scene to out_dir."""
+    """Write up to ``MAX_WINDOWS`` representative windows per scene to out_dir.
+
+    ``on_progress(stage, done, total)`` is told when scene detection starts and after each
+    chunk file is written (``total`` is 0 while it is not known yet).
+    """
+    notify = on_progress or (lambda stage, done, total: None)
     clip_id = video_path.stem
     clip_dir = prepare_clip_dir(video_path, out_dir)
     frame_rate = _frame_rate(video_path)
@@ -67,6 +74,7 @@ def chunk_video(
     ranges = _load_scenes(cache_file, min_scene_len_sec)
     from_cache = ranges is not None
     if ranges is None:
+        notify("detecting scenes", 0, 0)
         logger.info("%s 🔍 Detecting scenes...", prefix)
         scenes = detect(
             str(video_path),
@@ -101,6 +109,8 @@ def chunk_video(
     )
 
     chunks: list[Chunk] = []
+    planned = sum(len(kept) for *_, kept in plan)
+    notify("extracting chunks", 0, planned)
     for i, start, end, kept in plan:
         scene_chunks: list[Chunk] = []
         for j, window_start, window_end, position in kept:
@@ -108,6 +118,7 @@ def chunk_video(
             chunk_path = clip_dir / f"{chunk_id}.mp4"
             if not _has_video_stream(chunk_path):
                 _ffmpeg_extract(video_path, chunk_path, window_start, window_end)
+            notify("extracting chunks", len(chunks) + len(scene_chunks) + 1, planned)
             scene_chunks.append(
                 Chunk(
                     clip_id=clip_id,

@@ -90,7 +90,7 @@ def test_sync_variant_indexes_new_clips_and_deletes_removed(monkeypatch):
     bulked, deleted = [], []
     monkeypatch.setattr(app_module, "es", FakeES())
     monkeypatch.setattr(app_module, "_embed_cache", {f"{c}__scene__00{i}": [1.0] for c in "ab" for i in range(2)})
-    def fake_bulk(es, n, docs):
+    def fake_bulk(es, n, docs, chunk_size=100):
         bulked.append((n, [d.chunk_id for d in docs]))
         return len(docs)
 
@@ -110,3 +110,45 @@ def test_sync_variant_indexes_new_clips_and_deletes_removed(monkeypatch):
     app_module._sync_variant(variant, snap2, indexed)
     assert deleted == [(name, ["b__scene__000", "b__scene__001"])]
     assert set(indexed) == {"a.mp4"}
+
+
+def _prepare_indexer(monkeypatch, bulked, fail=None):
+    monkeypatch.setattr(app_module, "es", FakeES())
+    monkeypatch.setattr(app_module, "_embed_cache", {f"{c}__scene__00{i}": [1.0] for c in "abc" for i in range(2)})
+
+    def fake_bulk(es, n, docs, chunk_size=100):
+        if fail and n.endswith(f"-{fail}"):
+            raise RuntimeError("cluster says no")
+        bulked.append((n, sorted({d.chunk_id.split("__")[0] for d in docs}), chunk_size))
+        return len(docs)
+
+    monkeypatch.setattr(app_module, "bulk_index", fake_bulk)
+    monkeypatch.setattr(app_module, "delete_ids", lambda *a: None)
+    monkeypatch.setattr(app_module, "list_ids", lambda *a: set())
+    monkeypatch.setattr(app_module, "_save_build_stats", lambda v: None)
+    monkeypatch.setattr(app_module, "index_stats", lambda es, n: {})
+    monkeypatch.setattr(app_module.time, "sleep", lambda s: None)  # the pause after an index error
+    snap = {f"{c}.mp4": _entry(c, 2) for c in "abc"}
+    monkeypatch.setattr(app_module, "_snapshot", snap)
+    return snap, {v.id: {} for v in VARIANTS}
+
+
+def test_sync_all_sends_each_finished_clip_to_the_four_indexes_before_the_next(monkeypatch):
+    bulked: list = []
+    snap, states = _prepare_indexer(monkeypatch, bulked)
+    app_module._sync_all(states, snap)
+    order = [(clip[0], n.split("-")[-1]) for n, clips, _ in bulked for clip in clips]
+    assert order == [(c, v.id) for c in "abc" for v in VARIANTS]
+    assert {size for *_, size in bulked} == {app_module.BULK_SIZE} == {100}
+    assert all(set(done) == set(snap) for done in states.values())
+
+
+def test_a_failing_index_does_not_stop_the_other_three(monkeypatch):
+    bulked: list = []
+    snap, states = _prepare_indexer(monkeypatch, bulked, fail="bbq")
+    app_module._sync_all(states, snap)
+    indexed_into = {n.split("-")[-1] for n, *_ in bulked}
+    assert indexed_into == {"flat", "hnsw", "diskbbq"}
+    assert states["bbq"] == {} and len(states["hnsw"]) == 3
+    assert app_module.variant_status["bbq"]["state"].startswith("error")
+    assert app_module.variant_status["hnsw"]["state"] == "ready"

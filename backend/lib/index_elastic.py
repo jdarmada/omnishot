@@ -193,11 +193,12 @@ def index_stats(es: Elasticsearch, name: str) -> dict:
 last_bulk_error: dict[str, str] = {}
 
 
-def bulk_index(es: Elasticsearch, name: str, docs: Iterable[ChunkDoc]) -> int:
+def bulk_index(es: Elasticsearch, name: str, docs: Iterable[ChunkDoc], chunk_size: int = 100) -> int:
+    """Bulk-index ``docs`` in requests of ``chunk_size`` documents; returns how many succeeded."""
     actions = (
         {"_index": name, "_id": d.chunk_id, "_source": asdict(d)} for d in docs
     )
-    success, errors = helpers.bulk(es, actions, raise_on_error=False)
+    success, errors = helpers.bulk(es, actions, chunk_size=chunk_size, raise_on_error=False)
     if errors:
         err = next(iter(errors[0].values()), {}).get("error", {})
         last_bulk_error[name] = err.get("reason") or str(errors[0])

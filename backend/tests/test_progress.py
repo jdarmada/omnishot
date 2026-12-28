@@ -15,30 +15,46 @@ def test_progress_lifecycle():
     assert p.snapshot()["phase"] == "idle"
     p.begin("a.mp4")
     assert p.snapshot()["phase"] == "chunking"
-    p.start("24s", [["a", "b"], ["c"]], cached={"a"})
+    p.start("a.mp4", "24s", [["a", "b"], ["c"]], cached={"a"})
     assert p.snapshot()["scenes"] == ["c.", "."]
-    p.mark("b", EMBEDDING)
+    p.mark("a.mp4", "b", EMBEDDING)
     assert p.snapshot()["scenes"][0] == "c~"
-    p.mark("b", DONE)
-    p.mark("c", FAILED)
+    p.mark("a.mp4", "b", DONE)
+    p.mark("a.mp4", "c", FAILED)
     snap = p.snapshot()
     assert (snap["scenes"], snap["total"], snap["done"]) == (["c#", "x"], 3, 2)
     assert snap["clip"] == "a.mp4" and snap["video_len"] == "24s"
-    p.finish()
+    p.finish("a.mp4")
     assert p.snapshot()["clip"] is None
+
+
+def test_the_embedding_clip_is_shown_and_the_others_listed():
+    p = IngestProgress()
+    p.begin("first.mp4")
+    p.start("first.mp4", "10s", [["a"]], set())
+    p.begin("second.mp4")  # chunked while the first one embeds
+    snap = p.snapshot()
+    assert (snap["clip"], snap["phase"]) == ("first.mp4", "embedding")
+    assert snap["next"] == [{"clip": "second.mp4", "phase": "chunking"}]
+    p.mark("second.mp4", "a", DONE)  # same chunk id in another clip: must not leak across runs
+    assert p.snapshot()["scenes"] == ["."]
+    p.finish("first.mp4")
+    snap = p.snapshot()
+    assert (snap["clip"], snap["phase"], snap["next"]) == ("second.mp4", "chunking", [])
 
 
 def test_unknown_chunk_is_ignored():
     p = IngestProgress()
-    p.start("1s", [["a"]], set())
-    p.mark("nope", DONE)
+    p.start("x.mp4", "1s", [["a"]], set())
+    p.mark("x.mp4", "nope", DONE)
+    p.mark("other.mp4", "a", DONE)
     assert p.snapshot()["scenes"] == ["."]
 
 
 def test_api_progress_serves_the_snapshot(monkeypatch):
     fake = IngestProgress()
     fake.begin("x.mp4")
-    fake.start("5s", [["a"]], {"a"})
+    fake.start("x.mp4", "5s", [["a"]], {"a"})
     monkeypatch.setattr(app_module, "progress", fake)
     body = client.get("/api/progress").json()
     assert body["clip"] == "x.mp4"
@@ -69,10 +85,11 @@ def test_ingest_updates_progress_and_clears_it(monkeypatch, tmp_path):
     seen = []
     fake = IngestProgress()
     monkeypatch.setattr(app_module, "progress", fake)
-    monkeypatch.setattr(app_module, "chunk_video", lambda *a: chunks)
+    monkeypatch.setattr(app_module, "chunk_video", lambda *a, **kw: chunks)
     monkeypatch.setattr(app_module, "_embed_cache", {"w0": [1.0]})
     monkeypatch.setattr(app_module, "_save_manifest", lambda m: None)
     monkeypatch.setattr(app_module, "make_video_input", lambda p: seen.append(fake.snapshot()["scenes"]) or {})
+    monkeypatch.setattr(app_module.pipeline, "retry_delay", 0)
     monkeypatch.setattr(app_module, "jina", SimpleNamespace(embed=lambda *a, **k: [[1.0]]))
     app_module._ingest_clip(clip, tmp_path, {})
     assert seen == [["c~", "."], ["c#", "~"]]  # cached chunk shown, then each embed in turn
