@@ -104,8 +104,9 @@ def pool_lines(pool: dict, width: int, peak: int = 0) -> list[Text]:
     head.append(f" {queue} {pool['unit']}")
     rate = pool["rate_per_min"]
     if width >= 70:  # the rate is the first thing to go on a narrow terminal
+        per_second = pool["unit"] in ("chunks", "docs")
         head.append(
-            f" · {rate / 60:.1f} chunks/s" if pool["unit"] == "chunks" else f" · {rate:.1f} {pool['unit']}/min",
+            f" · {rate / 60:.1f} {pool['unit']}/s" if per_second else f" · {rate:.1f} {pool['unit']}/min",
             style="dim",
         )
     if any(t["state"] in ("wait", "error") for t in threads):

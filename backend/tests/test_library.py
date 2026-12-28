@@ -6,6 +6,10 @@ import pytest
 from backend import app as app_module
 
 
+def _plan(chunks):
+    return SimpleNamespace(chunks=chunks, extract=lambda c: None)
+
+
 def test_set_library_missing_path(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         app_module.set_library(tmp_path / "does-not-exist")
@@ -60,7 +64,7 @@ def test_incomplete_embedding_keeps_clip_queued(monkeypatch, tmp_path, caplog):
         chunk_id="new-window", clip_id="clip", path=tmp_path / "chunk.mp4",
         start_sec=0, end_sec=3, duration=3, strategy=app_module.CHUNKING_VERSION,
     )
-    monkeypatch.setattr(app_module, "chunk_video", lambda *args, **kw: [chunk])
+    monkeypatch.setattr(app_module, "plan_video", lambda *args, **kw: _plan([chunk]))
     monkeypatch.setattr(app_module, "_embed_cache", {})
     monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
 
@@ -91,7 +95,7 @@ def test_failed_chunk_is_requeued_and_embedded_chunks_are_kept(monkeypatch, tmp_
         )
         for i, position in enumerate(["start", "middle", "end"])
     ]
-    monkeypatch.setattr(app_module, "chunk_video", lambda *args, **kw: chunks)
+    monkeypatch.setattr(app_module, "plan_video", lambda *args, **kw: _plan(chunks))
     monkeypatch.setattr(app_module, "_embed_cache", {})
     monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
     monkeypatch.setattr(app_module.pipeline, "retry_delay", 0)
@@ -140,7 +144,7 @@ def test_ingest_summary_and_debug_steps(monkeypatch, tmp_path, caplog, level):
             (0, "full", 0, 2), (1, "start", 2, 5), (1, "end", 5, 7),
         ])
     ]
-    monkeypatch.setattr(app_module, "chunk_video", lambda *args, **kw: chunks)
+    monkeypatch.setattr(app_module, "plan_video", lambda *args, **kw: _plan(chunks))
     monkeypatch.setattr(app_module, "_embed_cache", {chunks[0].chunk_id: [1.0]})
     monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
     monkeypatch.setattr(app_module, "make_video_input", lambda path: {"video": "proxy"})
@@ -175,7 +179,7 @@ def test_embeddings_survive_a_process_stop_mid_clip(monkeypatch, tmp_path):
         for i in range(4)
     ]
     store = EmbedStore(tmp_path / "chunks")
-    monkeypatch.setattr(app_module, "chunk_video", lambda *a, **kw: chunks)
+    monkeypatch.setattr(app_module, "plan_video", lambda *a, **kw: _plan(chunks))
     monkeypatch.setattr(app_module, "_embed_cache", store)
     monkeypatch.setattr(app_module, "_save_manifest", lambda m: None)
     monkeypatch.setattr(app_module, "make_video_input", lambda p: {"video": p.name})

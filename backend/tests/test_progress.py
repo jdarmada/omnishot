@@ -10,6 +10,10 @@ from backend.lib.progress import CACHED, DONE, EMBEDDING, FAILED, IngestProgress
 client = TestClient(app_module.app)
 
 
+def _plan(chunks):
+    return SimpleNamespace(chunks=chunks, extract=lambda c: None)
+
+
 def test_progress_lifecycle():
     p = IngestProgress()
     assert p.snapshot()["phase"] == "idle"
@@ -85,7 +89,7 @@ def test_ingest_updates_progress_and_clears_it(monkeypatch, tmp_path):
     seen = []
     fake = IngestProgress()
     monkeypatch.setattr(app_module, "progress", fake)
-    monkeypatch.setattr(app_module, "chunk_video", lambda *a, **kw: chunks)
+    monkeypatch.setattr(app_module, "plan_video", lambda *a, **kw: _plan(chunks))
     monkeypatch.setattr(app_module, "_embed_cache", {"w0": [1.0]})
     monkeypatch.setattr(app_module, "_save_manifest", lambda m: None)
     monkeypatch.setattr(app_module, "make_video_input", lambda p: seen.append(fake.snapshot()["scenes"]) or {})

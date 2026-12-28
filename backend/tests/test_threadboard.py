@@ -38,6 +38,7 @@ def test_idle_keeps_what_the_thread_did_last_and_rate_counts_recent_work():
 
     def work():
         board.busy("a.mp4 → flat")
+        clock[0] = 32.0  # the request lasts two seconds
         board.tick()
         board.idle("a.mp4  flat ✓")
 
@@ -46,10 +47,75 @@ def test_idle_keeps_what_the_thread_did_last_and_rate_counts_recent_work():
     clock[0] = 40.0
     pool = board.snapshot()["pools"][0]
     t = pool["threads"][0]
-    assert (t["state"], t["task"], t["last"], t["last_ago"], pool["busy"]) == ("idle", "", "a.mp4  flat ✓", 10.0, 0)
-    assert pool["rate_per_min"] == 1.5  # 1 clip over the 40 s the board has existed
-    clock[0] = 200.0  # long after: the old completion left the window
-    assert board.snapshot()["pools"][0]["rate_per_min"] == 0.0
+    assert (t["state"], t["task"], t["last"], t["last_ago"], pool["busy"]) == ("idle", "", "a.mp4  flat ✓", 8.0, 0)
+    assert pool["rate_per_min"] == 30.0  # 1 unit in the 2 s it was running; the 8 idle seconds do not count
+    clock[0] = 5000.0  # idle for ages: the speed of the work itself does not decay
+    assert board.snapshot()["pools"][0]["rate_per_min"] == 30.0
+
+
+def _drive(board, clock, script):
+    """Run ``(time, action)`` steps on the board's single thread named ``t``."""
+    def work():
+        for at, action in script:
+            clock[0] = at
+            action()
+
+    in_thread("t", work)
+
+
+def test_rate_counts_running_time_only_not_waiting_nor_idle():
+    clock = [0.0]
+    board = ThreadBoard(window=60.0, clock=lambda: clock[0])
+    board.register("p", "P", ["t"], "docs")
+    _drive(board, clock, [
+        (0.0, lambda: board.wait("waiting for work")),  # 10 s waiting
+        (10.0, lambda: board.busy("bulk")),
+        (12.0, lambda: board.tick(100)),  # 100 docs in 2 s of running
+        (12.0, board.idle),
+        (60.0, lambda: board.busy("bulk")),  # a long idle stretch in between
+        (61.0, lambda: board.tick(100)),
+        (61.0, board.idle),
+    ])
+    clock[0] = 100.0
+    assert board.snapshot()["pools"][0]["rate_per_min"] == 200 * 60 / 3  # 200 docs over 3 s running
+
+
+def test_rate_looks_at_the_last_window_of_running_time():
+    clock = [0.0]
+    board = ThreadBoard(window=10.0, clock=lambda: clock[0])
+    board.register("p", "P", ["t"], "docs")
+    _drive(board, clock, [
+        (0.0, lambda: board.busy("slow")),
+        (10.0, lambda: board.tick(10)),  # slow period: 1 unit/s
+        (10.0, board.idle),
+        (500.0, lambda: board.busy("fast")),
+        (505.0, lambda: board.tick(50)),  # fast period: 10 units/s
+        (505.0, board.idle),
+    ])
+    clock[0] = 600.0
+    rate = board.snapshot()["pools"][0]["rate_per_min"]
+    # The last 10 s of running = the 5 s of fast work + the last 5 s of the slow period, whose
+    # completion (stamped when it finished) falls inside: 60 units over 10 s.
+    assert rate == (50 + 10) * 60 / 10
+
+
+def test_a_pool_runs_while_any_of_its_threads_does():
+    clock = [0.0]
+    board = ThreadBoard(window=60.0, clock=lambda: clock[0])
+    board.register("p", "P", ["a", "b"], "chunks")
+
+    def step(name, at, action):
+        def work():
+            clock[0] = at
+            action()
+        in_thread(name, work)
+
+    step("a", 0.0, lambda: board.busy("x"))
+    step("b", 2.0, lambda: board.busy("y"))
+    step("a", 4.0, lambda: (board.tick(4), board.idle()))
+    step("b", 6.0, lambda: (board.tick(6), board.idle()))
+    clock[0] = 10.0
+    assert board.snapshot()["pools"][0]["rate_per_min"] == 10 * 60 / 6  # 6 s with at least one running, not 4+4
 
 
 def test_a_failing_queue_callback_does_not_break_the_snapshot():
@@ -61,7 +127,7 @@ def test_a_failing_queue_callback_does_not_break_the_snapshot():
 
 def test_pipeline_threads_show_up_on_the_board():
     board = ThreadBoard()
-    board.register("chunker", "CHUNKER", ["chunker"], "clips")
+    board.register("chunker", "CHUNKER", ["chunker-1"], "clips")
     board.register("embed", "EMBED", ["embed-1"], "chunks")
     seen: dict = {}
     gate = threading.Event()

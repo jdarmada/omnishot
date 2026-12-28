@@ -33,17 +33,20 @@ class _Pool:
     unit: str
     threads: list[str]
     queue: Callable[[], int] | None = None
-    done: deque = field(default_factory=deque)  # completion timestamps, for the rate
+    done: deque = field(default_factory=deque)  # (time, count) of finished work, for the rate
+    spans: deque = field(default_factory=deque)  # (start, end) of the periods a thread was running
+    active_since: float | None = None  # start of the current period, while a thread is running
 
 
 class ThreadBoard:
+    """``window`` is how many seconds of *running* time the rate is measured over (idle time never counts)."""
+
     def __init__(self, window: float = 60.0, clock: Callable[[], float] = time.time) -> None:
         self._lock = threading.Lock()
         self._pools: dict[str, _Pool] = {}
         self._threads: dict[str, _Thread] = {}
         self._window = window
         self._clock = clock
-        self._born = clock()
 
     def register(self, pool: str, label: str, threads: Iterable[str], unit: str) -> None:
         with self._lock:
@@ -60,14 +63,31 @@ class ThreadBoard:
     def _mine(self) -> _Thread | None:
         return self._threads.get(threading.current_thread().name)
 
+    def _running(self, pool: _Pool) -> int:
+        return sum(1 for name in pool.threads if self._threads[name].state == BUSY)
+
+    def _transition(self, t: _Thread, state: str, now: float) -> None:
+        """Move a thread to ``state``, opening or closing its pool's running period as needed."""
+        pool = self._pools[t.pool]
+        before = self._running(pool)
+        t.state = state
+        after = self._running(pool)
+        if not before and after:
+            pool.active_since = now
+        elif before and not after and pool.active_since is not None:
+            pool.spans.append((pool.active_since, now))
+            pool.active_since = None
+
     def _set(self, state: str, task: str) -> None:
         with self._lock:
             t = self._mine()
             if t is None:
                 return
+            now = self._clock()
             if state != t.state or not t.since:
-                t.since = self._clock()
-            t.state, t.task = state, task
+                t.since = now
+            self._transition(t, state, now)
+            t.task = task
 
     def busy(self, task: str) -> None:
         self._set(BUSY, task)
@@ -83,16 +103,44 @@ class ThreadBoard:
             t = self._mine()
             if t is None:
                 return
+            now = self._clock()
             if last is not None:
-                t.last, t.last_at = last, self._clock()
-            t.state, t.task, t.since = IDLE, "", self._clock()
+                t.last, t.last_at = last, now
+            self._transition(t, IDLE, now)
+            t.task, t.since = "", now
 
-    def tick(self) -> None:
-        """One unit of work finished by this thread's pool (feeds the rate)."""
+    def tick(self, count: int = 1) -> None:
+        """``count`` units of work finished by this thread's pool (feeds the rate)."""
         with self._lock:
             t = self._mine()
             if t is not None:
-                self._pools[t.pool].done.append(self._clock())
+                self._pools[t.pool].done.append((self._clock(), count))
+
+    def _rate(self, pool: _Pool, now: float) -> float:
+        """Units per minute over the last ``window`` seconds the pool was *running*.
+
+        Time spent idle or waiting (for work, a retry, a free slot) is left out, so the figure
+        is the speed of the work itself, and it stays put while nothing runs.
+        """
+        spans = list(pool.spans)
+        if pool.active_since is not None:
+            spans.append((pool.active_since, now))
+        active, start = 0.0, None
+        for a, b in reversed(spans):
+            take = min(b - a, self._window - active)
+            active += take
+            start = b - take
+            if active >= self._window:
+                break
+        if start is None:
+            return 0.0
+        done = sum(n for at, n in pool.done if at >= start)
+        # Forget what can no longer be inside the window.
+        while len(pool.spans) > 1 and pool.spans[0][1] < start:
+            pool.spans.popleft()
+        while pool.done and pool.done[0][0] < start:
+            pool.done.popleft()
+        return done * 60.0 / max(active, 1.0)
 
     # -- read side -----------------------------------------------------------
 
@@ -101,9 +149,6 @@ class ThreadBoard:
         out = []
         with self._lock:
             for pid, pool in self._pools.items():
-                while pool.done and pool.done[0] < now - self._window:
-                    pool.done.popleft()
-                span = max(1.0, min(self._window, now - self._born))
                 threads = []
                 for name in pool.threads:
                     t = self._threads[name]
@@ -121,7 +166,7 @@ class ThreadBoard:
                     "unit": pool.unit,
                     "size": len(threads),
                     "busy": sum(1 for x in threads if x["state"] in (BUSY, WAIT)),
-                    "rate_per_min": round(len(pool.done) * 60.0 / span, 2),
+                    "rate_per_min": round(self._rate(pool, now), 2),
                     "threads": threads,
                     "_queue": pool.queue,
                 })

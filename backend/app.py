@@ -29,7 +29,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -41,7 +41,7 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib.chunk_video import CHUNKING_VERSION, chunk_video  # noqa: E402
+from lib.chunk_video import CHUNKING_VERSION, plan_video  # noqa: E402
 from lib.embed_jina import EmbedConfig, JinaClient  # noqa: E402
 from lib.embed_store import EmbedStore  # noqa: E402
 from lib.index_elastic import (  # noqa: E402
@@ -258,8 +258,13 @@ CHUNK_RETRY_DELAY = 2.0
 # Pause before a clip with pending chunks is picked up again (seconds, per failed pass).
 CLIP_RETRY_BACKOFF = (10, 30, 120, 300)
 BULK_SIZE = int(os.environ.get("BULK_SIZE", "100"))  # documents per Elasticsearch bulk request
-EMBED_WORKERS = int(os.environ.get("EMBED_WORKERS", "3"))  # parallel Jina requests
-CHUNK_LOOKAHEAD = int(os.environ.get("CHUNK_LOOKAHEAD", "1"))  # clips chunked ahead of the embedding one
+EMBED_WORKERS = int(os.environ.get("EMBED_WORKERS", "3"))  # most parallel Jina requests (lowered on 429)
+CHUNK_WORKERS = int(os.environ.get("CHUNK_WORKERS", "0")) or None  # chunker threads; default from the CPU count
+CHUNK_QUEUE = int(os.environ.get("CHUNK_QUEUE", "200"))  # chunks cut and waiting for an embedding worker
+# The indexer buffers embedded chunks and sends them when BULK_SIZE are waiting, when nothing new
+# arrived for FLUSH_IDLE seconds, or when the oldest has waited FLUSH_MAX_AGE seconds.
+FLUSH_IDLE = float(os.environ.get("FLUSH_IDLE", "5"))
+FLUSH_MAX_AGE = float(os.environ.get("FLUSH_MAX_AGE", "30"))
 
 # The manifest is shared by the scanner, the pipeline and the indexer: every access goes
 # through this lock, and it is only ever mutated in place (never rebound).
@@ -279,7 +284,8 @@ def _chunk_clip(name: str, clip: Path, extra: dict) -> ClipRun:
     def on_progress(stage: str, done: int, total: int) -> None:
         board.busy(f"{clip.name} · {stage}" + (f" {done}/{total}" if total else ""))
 
-    chunks = chunk_video(clip, CHUNKS_DIR, on_progress=on_progress)
+    plan = plan_video(clip, CHUNKS_DIR, on_progress=on_progress)
+    chunks = plan.chunks
     shots: dict[int, list] = {}
     for c in chunks:
         shots.setdefault(getattr(c, "scene_index", 0), []).append(c)
@@ -304,8 +310,92 @@ def _chunk_clip(name: str, clip: Path, extra: dict) -> ClipRun:
     logger.info("%s 🎬 Starting embedding %d chunks (%d already cached)", prefix, len(todo), len(chunks) - len(todo))
     return ClipRun(
         name=name, clip=clip, chunks=chunks, todo=todo,
-        data={"where": where, "number": number, "prefix": prefix, "key": key, "t_clip": t_clip, **extra},
+        data={
+            "where": where, "number": number, "prefix": prefix, "key": key, "t_clip": t_clip,
+            "plan": plan, **extra,
+        },
     )
+
+
+def _extract_chunk(run: ClipRun, c) -> None:
+    """Pipeline stage 1b: write one chunk file; the chunk is queued for embedding right after."""
+    board.busy(f"{run.clip.name} · cutting chunk {run.data['number'][c.chunk_id]}/{len(run.chunks)}")
+    run.data["plan"].extract(c)
+
+
+_staged: list[tuple[ClipRun, Any]] = []  # embedded chunks the manifest does not know yet
+_stage_lock = threading.Lock()  # taken after _manifest_lock, never before
+_stage_changed = 0.0  # monotonic time of the last chunk staged or clip recorded
+
+
+def _chunk_record(c, uploaded_at: str) -> dict:
+    return {
+        "clip_id": c.clip_id,
+        "start_sec": c.start_sec,
+        "end_sec": c.end_sec,
+        "duration": c.duration,
+        "strategy": c.strategy,
+        "uploaded_at": uploaded_at,
+    }
+
+
+def _stage_chunk(run: ClipRun, c) -> None:
+    """An embedded chunk waits here for the indexer's next flush, which commits it to the manifest."""
+    global _stage_changed
+    with _stage_lock:
+        _staged.append((run, c))
+        _stage_changed = time.monotonic()
+        waiting = len(_staged)
+    if waiting == 1 or waiting % BULK_SIZE == 0:  # buffer started, or a bulk is full: the indexer checks its clock
+        _index_wakeup.set()
+
+
+def _unstage(name: str) -> None:
+    """The clip is recorded as a whole (or gone): its staged chunks are no longer needed."""
+    global _stage_changed
+    with _stage_lock:
+        _staged[:] = [(r, c) for r, c in _staged if r.name != name]
+        _stage_changed = time.monotonic()
+
+
+def _commit_staged() -> int:
+    """Record the staged chunks in the manifest (one write), so the indexer may send them.
+
+    A clip still being embedded gets a partial entry flagged ``incomplete``: should the backend
+    stop here, the next start resumes it from the cached vectors. Returns the chunks committed.
+    """
+    with _manifest_lock:
+        with _stage_lock:
+            items = list(_staged)
+            _staged.clear()
+        uploaded_at = time.strftime("%Y-%m-%d")
+        work: dict[str, dict] = {}
+        added = 0
+        for run, c in items:
+            if run.generation != _library_generation:
+                continue
+            entry = work.get(run.name)
+            if entry is None:
+                base = _manifest.get(run.name)
+                entry = {**base} if base else {
+                    "key": run.data["key"], "chunking_version": CHUNKING_VERSION, "source": str(run.clip),
+                    "chunk_ids": [], "chunk_paths": {}, "chunk_meta": {}, "incomplete": True,
+                }
+                entry["chunk_ids"] = list(entry["chunk_ids"])
+                entry["chunk_paths"] = dict(entry["chunk_paths"])
+                entry["chunk_meta"] = dict(entry["chunk_meta"])
+                work[run.name] = entry
+            if entry["key"] != run.data["key"] or c.chunk_id in entry["chunk_paths"]:
+                continue  # another version of the source owns this entry, or the chunk is recorded
+            entry["chunk_ids"].append(c.chunk_id)
+            entry["chunk_paths"][c.chunk_id] = str(c.path)
+            entry["chunk_meta"][c.chunk_id] = _chunk_record(c, uploaded_at)
+            added += 1
+        if added:
+            _manifest.update(work)
+            _save_manifest(_manifest)
+            _refresh_status(_manifest)
+        return added
 
 
 def _embed_chunk(run: ClipRun, c) -> None:
@@ -319,6 +409,7 @@ def _embed_chunk(run: ClipRun, c) -> None:
     [vec] = jina.embed([inp], task="retrieval.passage", config=_cfg)
     logger.debug("%s · %s · embedding ready", run.clip.name, description)
     _embed_cache[c.chunk_id] = vec  # written to disk right away
+    _stage_chunk(run, c)
     progress.mark(run.name, c.chunk_id, DONE)
     logger.info(
         "%s [%d/%d] Embedded chunk %d/%d of scene %d/%d in %s ✅",
@@ -358,7 +449,8 @@ def _finish_clip(run: ClipRun) -> int:
     clip, name, chunks, pending = run.clip, run.name, run.chunks, list(run.pending)
     total, prefix = len(chunks), run.data["prefix"]
     try:
-        done = [c for c in chunks if c.chunk_id in _embed_cache]
+        left = {c.chunk_id for c in pending}
+        done = [c for c in chunks if c.chunk_id in _embed_cache and c.chunk_id not in left]
         if not done:
             logger.warning("%s: no chunk embedded; will retry", clip.name)
             with _manifest_lock:
@@ -371,17 +463,7 @@ def _finish_clip(run: ClipRun) -> int:
             "source": str(clip),
             "chunk_ids": [c.chunk_id for c in done],
             "chunk_paths": {c.chunk_id: str(c.path) for c in done},
-            "chunk_meta": {
-                c.chunk_id: {
-                    "clip_id": c.clip_id,
-                    "start_sec": c.start_sec,
-                    "end_sec": c.end_sec,
-                    "duration": c.duration,
-                    "strategy": c.strategy,
-                    "uploaded_at": uploaded_at,
-                }
-                for c in done
-            },
+            "chunk_meta": {c.chunk_id: _chunk_record(c, uploaded_at) for c in done},
         }
         if pending:
             entry["incomplete"] = True
@@ -414,6 +496,7 @@ def _finish_clip(run: ClipRun) -> int:
 
 def _clip_finished(name: str) -> None:
     """A clip left the pipeline (recorded, dropped or failed): update the live state."""
+    _unstage(name)
     progress.finish(name)
     status["queue_done"] += 1
     nxt = progress.snapshot()
@@ -435,6 +518,7 @@ def _describe_chunk(run: ClipRun, c) -> str:
 
 pipeline = IngestPipeline(
     chunk_fn=_chunk_clip,
+    extract_fn=_extract_chunk,
     embed_fn=_embed_chunk,
     finish_fn=_finish_clip,
     generation_fn=lambda: _library_generation,
@@ -443,15 +527,16 @@ pipeline = IngestPipeline(
     board=board,
     describe=_describe_chunk,
     workers=EMBED_WORKERS,
-    lookahead=CHUNK_LOOKAHEAD,
+    chunk_workers=CHUNK_WORKERS,
+    max_ready=CHUNK_QUEUE,
     attempts=CHUNK_ATTEMPTS,
     retry_delay=CHUNK_RETRY_DELAY,
 )
 
 
-board.register("chunker", "CHUNKER", ["chunker"], "clips")
+board.register("chunker", "CHUNKER", [f"chunker-{i + 1}" for i in range(pipeline.chunk_workers)], "clips")
 board.register("embed", "EMBED", [f"embed-{i + 1}" for i in range(pipeline.workers)], "chunks")
-board.register("indexer", "INDEXER", ["indexer"], "clips")
+board.register("indexer", "INDEXER", ["indexer"], "docs")
 board.set_queue("chunker", lambda: pipeline.queue_sizes()["clips"])
 board.set_queue("embed", lambda: pipeline.queue_sizes()["chunks"])
 board.set_queue("indexer", lambda: _index_backlog())
@@ -698,20 +783,26 @@ def watcher() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_docs(name: str, entry: dict) -> list[ChunkDoc]:
-    """Documents of one manifest entry, with embeddings from the local cache."""
-    return [
-        ChunkDoc(
-            chunk_id=cid,
-            path=entry["chunk_paths"][cid],
-            uploader="library",
-            tags=[],
-            transcript=None,
-            embedding=_embed_cache[cid],
-            **entry["chunk_meta"][cid],
-        )
-        for cid in entry["chunk_ids"]
-    ]
+def _doc_for(entry: dict, chunk_id: str) -> ChunkDoc:
+    """Document of one chunk of a manifest entry, with its embedding from the local cache."""
+    return ChunkDoc(
+        chunk_id=chunk_id,
+        path=entry["chunk_paths"][chunk_id],
+        uploader="library",
+        tags=[],
+        transcript=None,
+        embedding=_embed_cache[chunk_id],
+        **entry["chunk_meta"][chunk_id],
+    )
+
+
+def _missing(snap: dict, indexed: dict[str, tuple]) -> list[tuple[str, str]]:
+    """``(clip, chunk id)`` of the embedded chunks the manifest holds and this index lacks."""
+    out = []
+    for clip, entry in snap.items():
+        have = set(indexed.get(clip, ()))
+        out.extend((clip, cid) for cid in entry["chunk_ids"] if cid not in have and cid in _embed_cache)
+    return out
 
 
 def _build_stats_file(variant_id: str) -> Path:
@@ -740,7 +831,7 @@ def _variant_progress(variant_id: str, snap: dict, indexed: dict) -> None:
     st = variant_status[variant_id]
     st["clips_total"] = len(snap)
     st["chunks_total"] = sum(len(e["chunk_ids"]) for e in snap.values())
-    st["clips_done"] = len(indexed)
+    st["clips_done"] = sum(1 for c, ids in indexed.items() if c in snap and set(snap[c]["chunk_ids"]) <= set(ids))
     st["chunks_done"] = sum(len(ids) for ids in indexed.values())
 
 
@@ -751,32 +842,58 @@ def _prune_variant(variant, snap: dict, indexed: dict[str, tuple]) -> bool:
     # Never let a bulk auto-create the index with a dynamic mapping (e.g. after the
     # cluster was recreated): re-create it with the right vector options first.
     create_index(es, name, dims=DIMS, index_options=variant.index_options)
-    for clip in [c for c, ids in indexed.items() if c not in snap or snap[c]["chunk_ids"] != list(ids)]:
+    for clip in list(indexed):
         keep = set(snap[clip]["chunk_ids"]) if clip in snap else set()
-        delete_ids(es, name, [i for i in indexed[clip] if i not in keep])
-        del indexed[clip]
+        stale = [i for i in indexed[clip] if i not in keep]
+        if not stale:
+            continue
+        delete_ids(es, name, stale)
+        kept = tuple(i for i in indexed[clip] if i in keep)
+        if kept:
+            indexed[clip] = kept
+        else:
+            del indexed[clip]
         changed = True
     _variant_progress(variant.id, snap, indexed)
     return changed
 
 
-def _index_clip(variant, snap: dict, indexed: dict[str, tuple], clip: str) -> None:
-    """Bulk-index one clip's chunks (batches of 100) into one index."""
+def _index_pending(variant, snap: dict, indexed: dict[str, tuple]) -> bool:
+    """Bulk-index what the manifest holds and this index lacks, in full bulks across clips.
+
+    Returns whether anything was sent.
+    """
+    todo = _missing(snap, indexed)
+    if not todo:
+        return False
     name = index_name(INDEX, variant.id)
     st = variant_status[variant.id]
-    docs = _build_docs(clip, snap[clip])
-    st.update(state="indexing", current=clip)
-    board.busy(f"{clip} → {variant.id} ({len(docs)} chunks)")
-    t0 = time.perf_counter()
-    if bulk_index(es, name, docs, chunk_size=BULK_SIZE) != len(docs):
-        reason = last_bulk_error.get(name, "unknown error")
-        raise RuntimeError(f"bulk indexing of {clip} failed: {reason}")
-    # Only successful bulks feed the build-time rate used for projections.
-    st["build_s"] += time.perf_counter() - t0
-    st["built_chunks"] += len(docs)
-    _save_build_stats(variant.id)
-    indexed[clip] = tuple(d.chunk_id for d in docs)
-    _variant_progress(variant.id, snap, indexed)
+    st.update(state="indexing", current=todo[0][0])
+    for i in range(0, len(todo), BULK_SIZE):
+        batch = todo[i : i + BULK_SIZE]
+        docs = [_doc_for(snap[clip], cid) for clip, cid in batch]
+        # Busy only while the bulk request is out: waiting for work is not indexing time.
+        board.busy(f"{len(docs)} chunks → {variant.id} ({i + len(batch)}/{len(todo)})")
+        t0 = time.perf_counter()
+        try:
+            sent = bulk_index(es, name, docs, chunk_size=BULK_SIZE)
+        finally:
+            board.idle()
+        if sent != len(docs):
+            reason = last_bulk_error.get(name, "unknown error")
+            raise RuntimeError(f"bulk indexing into {name} failed: {reason}")
+        # Only successful bulks feed the build-time rate used for projections.
+        st["build_s"] += time.perf_counter() - t0
+        st["built_chunks"] += len(docs)
+        board.tick(len(docs))
+        _save_build_stats(variant.id)
+        for clip, cid in batch:
+            indexed[clip] = (*indexed.get(clip, ()), cid)
+        st["current"] = batch[-1][0]
+        _variant_progress(variant.id, snap, indexed)
+        if _snapshot is not snap:  # stay responsive to library changes
+            break
+    return True
 
 
 def _finish_variant(variant, snap: dict, indexed: dict[str, tuple], changed: bool) -> None:
@@ -793,29 +910,34 @@ _index_states: dict[str, dict[str, tuple]] = {}  # per index: clip → chunk ids
 
 
 def _index_backlog() -> int:
-    """Clips recorded in the manifest that at least one index does not hold yet."""
+    """Documents waiting for Elasticsearch: staged ones plus what the least advanced index lacks."""
     snap, states = _snapshot, _index_states
-    return sum(1 for c in snap if any(c not in states.get(v.id, {}) for v in VARIANTS))
+    behind = max((len(_missing(snap, states.get(v.id, {}))) for v in VARIANTS), default=0)
+    with _stage_lock:
+        return behind + len(_staged)
 
 
-def _indexable(snap: dict, clip: str) -> bool:
-    return all(cid in _embed_cache for cid in snap[clip]["chunk_ids"])
+def _flush_due(buffered: int, changed: float, first_seen: float | None, now: float) -> bool:
+    """Whether the embedded chunks waiting for Elasticsearch should be sent now.
+
+    ``changed`` is when something last joined the buffer, ``first_seen`` when it stopped being empty.
+    """
+    if not buffered:
+        return False
+    if buffered >= BULK_SIZE or now - changed >= FLUSH_IDLE:
+        return True
+    return first_seen is not None and now - first_seen >= FLUSH_MAX_AGE
 
 
 def _sync_variant(variant, snap: dict, indexed: dict[str, tuple]) -> None:
-    """One pass over a single index: delete stale documents, then index missing clips."""
+    """One pass over a single index: delete stale documents, then index what is missing."""
     changed = _prune_variant(variant, snap, indexed)
-    for clip in [c for c in snap if c not in indexed and _indexable(snap, c)]:
-        _index_clip(variant, snap, indexed, clip)
-        changed = True
-        # Stay responsive to library changes: stop the pass if the manifest moved.
-        if _snapshot is not snap:
-            break
+    changed = _index_pending(variant, snap, indexed) or changed
     _finish_variant(variant, snap, indexed, changed)
 
 
-def _sync_all(states: dict[str, dict[str, tuple]], snap: dict) -> None:
-    """One pass over every index, clip by clip: a finished clip reaches all four right away."""
+def _sync_all(states: dict[str, dict[str, tuple]], snap: dict, index: bool = True) -> None:
+    """One pass over the four indexes: delete stale documents and, when ``index``, send what is missing."""
     changed = dict.fromkeys(states, False)
     failed: set[str] = set()
 
@@ -833,19 +955,19 @@ def _sync_all(states: dict[str, dict[str, tuple]], snap: dict) -> None:
     for v in VARIANTS:
         attempt(v, lambda v=v: changed.__setitem__(v.id, _prune_variant(v, snap, states[v.id])))
     last = None
-    for clip in [c for c in snap if _indexable(snap, c)]:
-        touched = False
+    if index:
+        def waiting() -> set[str]:
+            return {c for v in VARIANTS for c, _ in _missing(snap, states[v.id])}
+
+        before = waiting()  # clips that some index still lacks
         for v in VARIANTS:
-            if clip not in states[v.id]:
-                touched = True
-                attempt(v, lambda v=v, clip=clip: _index_clip(v, snap, states[v.id], clip))
-                changed[v.id] = changed[v.id] or clip in states[v.id]
-        if touched:
-            board.tick()
-            last = f"{clip}  " + " ".join(f"{v.id} {'✓' if clip in states[v.id] else '✗'}" for v in VARIANTS)
-        # Stay responsive to library changes: stop the pass if the manifest moved.
-        if _snapshot is not snap:
-            break
+            attempt(v, lambda v=v: changed.__setitem__(
+                v.id, _index_pending(v, snap, states[v.id]) or changed[v.id]
+            ))
+        if before:
+            last = f"{len(before)} clips  " + " ".join(
+                f"{v.id} {'✗' if v.id in failed else '✓'}" for v in VARIANTS
+            )
     for v in VARIANTS:
         attempt(v, lambda v=v: _finish_variant(v, snap, states[v.id], changed[v.id]))
     if failed:
@@ -875,7 +997,10 @@ def indexer() -> None:
     states = _index_states
     states.update({v.id: {} for v in VARIANTS})
     reconciled_gen = -1
+    first_seen: float | None = None  # when the buffer of chunks waiting for Elasticsearch stopped being empty
+    last_pass = 0.0
     while True:
+        woke = _index_wakeup.is_set()
         _index_wakeup.clear()  # before reading the manifest, so a change during the pass re-runs it
         try:
             snap = _snapshot
@@ -890,17 +1015,42 @@ def indexer() -> None:
                     present = list_ids(es, name)
                     delete_ids(es, name, present - wanted)
                     states[v.id] = {
-                        c: tuple(e["chunk_ids"]) for c, e in snap.items() if set(e["chunk_ids"]) <= present
+                        c: ids for c, e in snap.items() if (ids := tuple(i for i in e["chunk_ids"] if i in present))
                     }
                     variant_status[v.id].update(index_stats(es, name))
                 reconciled_gen = generation  # only once all four indexes were reconciled
-            _sync_all(states, snap)
+                woke = True
+            now = time.monotonic()
+            with _stage_lock:
+                staged = len(_staged)
+            buffered = staged + max(len(_missing(snap, states[v.id])) for v in VARIANTS)
+            if not buffered:
+                first_seen = None
+            elif first_seen is None:
+                first_seen = now
+            due = _flush_due(buffered, _stage_changed, first_seen, now)
+            if due:
+                _commit_staged()
+                snap = _snapshot
+            if due or woke or now - last_pass >= 2.0:
+                last_pass = now
+                _sync_all(states, snap, index=due)
+                if due:
+                    first_seen = None
         except Exception as e:
             logger.warning("indexing error: %s", e)
             for v in VARIANTS:
                 variant_status[v.id].update(state=f"error: {e}")
             time.sleep(5)
-        _index_wakeup.wait(2.0)
+        _index_wakeup.wait(0.5 if buffered_pending() else 2.0)
+
+
+def buffered_pending() -> bool:
+    """True while embedded chunks wait for a flush, so the indexer keeps checking its clock."""
+    with _stage_lock:
+        if _staged:
+            return True
+    return any(_missing(_snapshot, _index_states.get(v.id, {})) for v in VARIANTS)
 
 
 class SearchRequest(BaseModel):

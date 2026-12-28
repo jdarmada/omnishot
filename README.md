@@ -455,17 +455,32 @@ library removals can also clean up partially committed requests.
 Clips flow through three stages, each on its own thread(s):
 
 ```
-scanner ─▶ chunker (1 thread) ─▶ embedding pool (3 threads) ─▶ indexer (1 thread)
-           scenes + ffmpeg        proxy + Jina, one chunk        4 indexes, bulk of 100
+scanner ─▶ chunkers (CPU/4)  ─▶ embedding pool (≤ 3)  ─▶ indexer (1 thread)
+           scenes, then each     proxy + Jina, one chunk   buffer → bulks of 100
+           chunk file as cut     per request, self-throttled  to the 4 indexes
 ```
 
-The chunker works on the next clip while the current one embeds (it never gets more
-than one clip ahead, which bounds disk use); a chunk that fails goes back to the end
-of the pool's queue; a finished clip is recorded in the manifest and the indexer sends
-it to the four indexes, one clip at a time. `EMBED_WORKERS` (default 3) sets the number
-of parallel Jina requests: lower it if you hit rate limits (HTTP 429, retried with the
-server's `Retry-After`). `CHUNK_LOOKAHEAD` (default 1) and `BULK_SIZE` (default 100) tune
-the other two. Switching the library cancels the work in flight.
+- **Chunkers** plan a clip (scenes and windows), then write its chunk files one by one;
+  each chunk is queued for embedding as soon as its file exists, so the pool never waits
+  for a whole video. They pause while `CHUNK_QUEUE` (default 200) chunks are already
+  waiting, which bounds disk and CPU use. Their number follows the CPU count
+  (`cores / 4`, 1 to 4); `CHUNK_WORKERS` overrides it.
+- **Embedding pool**: `EMBED_WORKERS` (default 3) is the *ceiling* of parallel Jina
+  requests, not a CPU matter. On a rate limit (HTTP 429, after the retries that honour
+  `Retry-After`) the number of simultaneous requests is halved, then it creeps back up
+  after a streak of successes. A chunk that fails goes back to the end of the queue.
+- **Indexer** buffers the embedded chunks and sends them to the four indexes when
+  `BULK_SIZE` (default 100) are waiting, when nothing new arrived for `FLUSH_IDLE`
+  seconds (default 5), or when the oldest has waited `FLUSH_MAX_AGE` seconds (default 30).
+  A bulk can span several clips, so chunks become searchable before their video is done.
+  The manifest is committed once per flush; a clip still being embedded is flagged
+  `incomplete`, so a stopped backend resumes it from the cached vectors.
+
+Switching the library cancels the work in flight.
+
+The web app shows the same thing: the **pipeline ▾** button in the status line opens a
+panel (polled every second while open) with the library bar, the clip being embedded
+with its chunk map, and one line per thread grouped by pool.
 
 ### Live monitor
 

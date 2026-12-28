@@ -100,7 +100,7 @@ def test_sync_variant_indexes_new_clips_and_deletes_removed(monkeypatch):
     monkeypatch.setattr(app_module, "_snapshot", snap)
     indexed: dict = {}
     app_module._sync_variant(variant, snap, indexed)
-    assert [b[0] for b in bulked] == [name, name]
+    assert bulked == [(name, ["a__scene__000", "a__scene__001", "b__scene__000", "b__scene__001"])]  # one full bulk
     assert set(indexed) == {"a.mp4", "b.mp4"}
     st = app_module.variant_status["bbq"]
     assert (st["clips_done"], st["chunks_done"], st["state"], st["size_bytes"]) == (2, 4, "ready", 42)
@@ -133,14 +133,140 @@ def _prepare_indexer(monkeypatch, bulked, fail=None):
     return snap, {v.id: {} for v in VARIANTS}
 
 
-def test_sync_all_sends_each_finished_clip_to_the_four_indexes_before_the_next(monkeypatch):
+def test_sync_all_fills_each_bulk_across_clips_for_each_of_the_four_indexes(monkeypatch):
     bulked: list = []
     snap, states = _prepare_indexer(monkeypatch, bulked)
     app_module._sync_all(states, snap)
-    order = [(clip[0], n.split("-")[-1]) for n, clips, _ in bulked for clip in clips]
-    assert order == [(c, v.id) for c in "abc" for v in VARIANTS]
+    assert [(n.split("-")[-1], clips) for n, clips, _ in bulked] == [(v.id, ["a", "b", "c"]) for v in VARIANTS]
     assert {size for *_, size in bulked} == {app_module.BULK_SIZE} == {100}
     assert all(set(done) == set(snap) for done in states.values())
+
+
+def test_sync_all_without_index_only_prunes(monkeypatch):
+    bulked: list = []
+    snap, states = _prepare_indexer(monkeypatch, bulked)
+    app_module._sync_all(states, snap, index=False)
+    assert bulked == [] and all(done == {} for done in states.values())
+
+
+def test_bulks_are_cut_at_bulk_size_across_clips(monkeypatch):
+    sizes = []
+    monkeypatch.setattr(app_module, "es", FakeES())
+    monkeypatch.setattr(app_module, "BULK_SIZE", 4)
+    snap = {f"{c}.mp4": _entry(c, 3) for c in "abc"}
+    monkeypatch.setattr(app_module, "_snapshot", snap)
+    monkeypatch.setattr(app_module, "_embed_cache", {cid: [1.0] for e in snap.values() for cid in e["chunk_ids"]})
+    monkeypatch.setattr(
+        app_module, "bulk_index", lambda es, n, docs, chunk_size=100: sizes.append(len(docs)) or len(docs)
+    )
+    monkeypatch.setattr(app_module, "_save_build_stats", lambda v: None)
+    monkeypatch.setattr(app_module, "index_stats", lambda es, n: {})
+    indexed: dict = {}
+    assert app_module._index_pending(get_variant("flat"), snap, indexed) is True
+    assert sizes == [4, 4, 1]
+    assert all(len(ids) == 3 for ids in indexed.values())
+    assert app_module._index_pending(get_variant("flat"), snap, indexed) is False  # nothing left
+
+
+def test_a_partly_indexed_clip_only_sends_its_missing_chunks_and_counts_as_done_when_complete(monkeypatch):
+    sent = []
+    monkeypatch.setattr(app_module, "es", FakeES())
+    snap = {"a.mp4": _entry("a", 3)}
+    monkeypatch.setattr(app_module, "_snapshot", snap)
+    monkeypatch.setattr(app_module, "_embed_cache", {cid: [1.0] for cid in snap["a.mp4"]["chunk_ids"]})
+    def fake_bulk(es, n, docs, chunk_size=100):
+        sent.append([d.chunk_id for d in docs])
+        return len(docs)
+
+    monkeypatch.setattr(app_module, "bulk_index", fake_bulk)
+    monkeypatch.setattr(app_module, "_save_build_stats", lambda v: None)
+    indexed = {"a.mp4": ("a__scene__000",)}
+    variant = get_variant("flat")
+    app_module._variant_progress(variant.id, snap, indexed)
+    assert app_module.variant_status["flat"]["clips_done"] == 0  # one chunk of three is not a clip
+    app_module._index_pending(variant, snap, indexed)
+    assert sent == [["a__scene__001", "a__scene__002"]]
+    assert app_module.variant_status["flat"]["clips_done"] == 1
+
+
+def test_pruning_keeps_the_chunks_still_wanted_and_deletes_the_others(monkeypatch):
+    deleted = []
+    monkeypatch.setattr(app_module, "es", FakeES())
+    monkeypatch.setattr(app_module, "delete_ids", lambda es, n, ids: deleted.append(list(ids)))
+    snap = {"a.mp4": _entry("a", 2)}
+    indexed = {"a.mp4": ("a__scene__000", "a__scene__001", "a__old"), "gone.mp4": ("g1",)}
+    assert app_module._prune_variant(get_variant("flat"), snap, indexed) is True
+    assert deleted == [["a__old"], ["g1"]]
+    assert indexed == {"a.mp4": ("a__scene__000", "a__scene__001")}
+
+
+def test_flush_rule_size_idle_and_max_age(monkeypatch):
+    monkeypatch.setattr(app_module, "BULK_SIZE", 100)
+    monkeypatch.setattr(app_module, "FLUSH_IDLE", 5.0)
+    monkeypatch.setattr(app_module, "FLUSH_MAX_AGE", 30.0)
+    due = app_module._flush_due
+    assert not due(0, 0.0, None, 1000.0)  # nothing buffered
+    assert not due(10, 99.0, 90.0, 100.0)  # recent, small
+    assert due(100, 99.9, 99.0, 100.0)  # the size asks for it
+    assert due(3, 94.0, 90.0, 100.0)  # nothing new for 5 s
+    assert not due(3, 99.0, 90.0, 100.0)  # a chunk arrived a second ago…
+    assert due(3, 99.0, 70.0, 100.0)  # …but the oldest has waited 30 s
+
+
+class _Run:
+    def __init__(self, name, key="k", generation=0):
+        self.name, self.generation, self.clip = name, generation, f"/library/{name}"
+        self.data = {"key": key}
+
+
+def _chunk(cid):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        chunk_id=cid, clip_id="a", path=f"/chunks/{cid}.mp4", start_sec=0.0, end_sec=1.0, duration=1.0, strategy="s"
+    )
+
+
+@pytest.fixture
+def clean_stage(monkeypatch):
+    manifest: dict = {}
+    monkeypatch.setattr(app_module, "_manifest", manifest)
+    monkeypatch.setattr(app_module, "_save_manifest", lambda m: None)
+    monkeypatch.setattr(app_module, "_staged", [])
+    monkeypatch.setattr(app_module, "_library_generation", 0)
+    return manifest
+
+
+def test_commit_staged_records_a_partial_clip_flagged_incomplete(clean_stage):
+    run = _Run("a.mp4")
+    for cid in ("a__0", "a__1"):
+        app_module._stage_chunk(run, _chunk(cid))
+    assert clean_stage == {}  # nothing reaches the manifest before a flush
+    assert app_module._commit_staged() == 2
+    entry = clean_stage["a.mp4"]
+    assert entry["chunk_ids"] == ["a__0", "a__1"] and entry["incomplete"] is True
+    assert entry["chunk_paths"]["a__1"] == "/chunks/a__1.mp4" and entry["chunk_meta"]["a__0"]["clip_id"] == "a"
+    app_module._stage_chunk(run, _chunk("a__2"))
+    assert app_module._commit_staged() == 1
+    assert clean_stage["a.mp4"]["chunk_ids"] == ["a__0", "a__1", "a__2"]  # extended, not replaced
+
+
+def test_commit_staged_ignores_known_chunks_old_generations_and_other_sources(clean_stage):
+    clean_stage["a.mp4"] = {**_entry("a", 1), "key": "k"}
+    clean_stage["a.mp4"]["chunk_ids"] = ["a__0"]
+    clean_stage["a.mp4"]["chunk_paths"] = {"a__0": "/x"}
+    app_module._stage_chunk(_Run("a.mp4"), _chunk("a__0"))  # already recorded
+    app_module._stage_chunk(_Run("b.mp4", generation=-1), _chunk("b__0"))  # library switched meanwhile
+    app_module._stage_chunk(_Run("a.mp4", key="other"), _chunk("a__9"))  # the source was replaced
+    assert app_module._commit_staged() == 0
+    assert list(clean_stage) == ["a.mp4"] and "incomplete" not in clean_stage["a.mp4"]
+
+
+def test_a_recorded_clip_drops_its_staged_chunks(clean_stage):
+    app_module._stage_chunk(_Run("a.mp4"), _chunk("a__0"))
+    app_module._stage_chunk(_Run("b.mp4"), _chunk("b__0"))
+    app_module._unstage("a.mp4")
+    assert [r.name for r, _ in app_module._staged] == ["b.mp4"]
 
 
 def test_a_failing_index_does_not_stop_the_other_three(monkeypatch):
@@ -152,3 +278,4 @@ def test_a_failing_index_does_not_stop_the_other_three(monkeypatch):
     assert states["bbq"] == {} and len(states["hnsw"]) == 3
     assert app_module.variant_status["bbq"]["state"].startswith("error")
     assert app_module.variant_status["hnsw"]["state"] == "ready"
+

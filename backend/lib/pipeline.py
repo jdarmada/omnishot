@@ -1,16 +1,19 @@
-"""Threaded ingestion pipeline: one chunker thread feeding a pool of embedding workers.
+"""Threaded ingestion pipeline: a few chunker threads feeding a pool of embedding workers.
 
-    submit() ─▶ [clip queue] ─▶ chunker (1 thread) ─▶ [chunk queue] ─▶ N embedding workers
+    submit() ─▶ [clip queue] ─▶ chunkers (CPU bound) ─▶ [chunk queue] ─▶ N embedding workers
                                                                               │
                               finish_fn(run), once every chunk of a clip is resolved ◀┘
 
-* The chunker splits one clip at a time into scenes and chunks (``chunk_fn``).
+* A chunker plans a clip (``chunk_fn``: scenes and chunks, nothing written yet), then writes
+  its chunk files one by one (``extract_fn``) and queues each chunk for embedding as soon
+  as its file exists: the workers never wait for a whole clip to be cut.
+* Chunkers pause while ``max_ready`` chunks are waiting for a worker, which bounds the disk
+  and CPU used ahead of the embedding, whatever the length of the clips.
 * The workers embed one chunk each (``embed_fn``). A chunk that fails goes back to the
   end of the queue, up to ``attempts`` tries with a growing pause, then is left pending.
+  A rate limit (429) lowers the number of simultaneous requests, which then creeps back up.
 * When a clip has no chunk left to resolve, ``finish_fn`` records it. Indexing into
   Elasticsearch is not done here: ``finish_fn`` is expected to hand the clip over.
-* The chunker holds at most ``1 + lookahead`` clips that are not finished, so it works on
-  the next clip while the current one embeds but never extracts a whole library ahead.
 * ``generation_fn`` returns the current library generation; work started under an older
   one (the library was switched meanwhile) is dropped instead of recorded.
 
@@ -21,6 +24,7 @@ network, so the GIL is not the limit.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 import time
@@ -39,6 +43,55 @@ def _short(error: Exception) -> str:
     return type(error).__name__.removesuffix("Error").lower() or "error"
 
 
+def default_chunk_workers() -> int:
+    """Chunker threads for this machine: ffmpeg and scene detection are CPU bound."""
+    return max(1, min(4, (os.cpu_count() or 4) // 4))
+
+
+class Concurrency:
+    """How many embedding requests may run at once: halved on a rate limit, +1 after a streak.
+
+    ``limit`` never goes above ``ceiling`` (the pool size) nor below 1.
+    """
+
+    def __init__(self, ceiling: int, ramp: int = 8) -> None:
+        self.ceiling = max(1, ceiling)
+        self.limit = self.ceiling
+        self.ramp = ramp  # successes in a row before one more request is allowed
+        self._active = 0
+        self._streak = 0
+        self._cond = threading.Condition()
+
+    def acquire(self) -> None:
+        with self._cond:
+            while self._active >= self.limit:
+                self._cond.wait()
+            self._active += 1
+
+    def release(self, outcome: str | None = None) -> str | None:
+        """Give the permit back; ``outcome`` is ``"ok"``, ``"rate_limited"`` or None (other failure).
+
+        Returns a short message when the limit changed.
+        """
+        message = None
+        with self._cond:
+            self._active -= 1
+            if outcome == "rate_limited":
+                self._streak = 0
+                lowered = max(1, self.limit // 2)
+                if lowered != self.limit:
+                    message = f"rate limited: embedding concurrency {self.limit} → {lowered}"
+                    self.limit = lowered
+            elif outcome == "ok":
+                self._streak += 1
+                if self._streak >= self.ramp and self.limit < self.ceiling:
+                    self._streak = 0
+                    self.limit += 1
+                    message = f"embedding concurrency back to {self.limit}"
+            self._cond.notify_all()
+        return message
+
+
 @dataclass
 class ClipRun:
     """One clip travelling through the pipeline."""
@@ -53,7 +106,6 @@ class ClipRun:
     attempts: dict = field(default_factory=dict)
     remaining: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
-    holds_slot: bool = False
     queue: Any = None  # where this run's chunks wait (the pool's, or a private one when run inline)
 
 
@@ -62,6 +114,7 @@ class IngestPipeline:
         self,
         *,
         chunk_fn: Callable[[str, Any, dict], ClipRun],
+        extract_fn: Callable[[ClipRun, Any], None] | None = None,
         embed_fn: Callable[[ClipRun, Any], None],
         finish_fn: Callable[[ClipRun], int],
         generation_fn: Callable[[], int] = lambda: 0,
@@ -70,21 +123,25 @@ class IngestPipeline:
         board: Any = None,
         describe: Callable[[ClipRun, Any], str] | None = None,
         workers: int = 3,
-        lookahead: int = 1,
+        chunk_workers: int | None = None,
+        max_ready: int = 200,
         attempts: int = 3,
         retry_delay: float = 2.0,
     ) -> None:
         self._chunk_fn, self._embed_fn, self._finish_fn = chunk_fn, embed_fn, finish_fn
+        self._extract_fn = extract_fn
         self._generation_fn = generation_fn
         self._on_failure, self._on_abort = on_failure, on_abort
         self._board = board  # optional ThreadBoard: what each thread is doing
         self._describe = describe or (lambda run, chunk: f"{run.name} · {chunk.chunk_id}")
         self.workers = max(1, workers)
+        self.chunk_workers = max(1, chunk_workers if chunk_workers is not None else default_chunk_workers())
+        self.max_ready = max(1, max_ready)
+        self.concurrency = Concurrency(self.workers)
         self.attempts = attempts
         self.retry_delay = retry_delay  # attribute: tests and callers may change it
         self._clips: queue.Queue = queue.Queue()
         self._tasks: queue.Queue = queue.Queue()
-        self._slots = threading.Semaphore(1 + max(0, lookahead))
         self._inflight: set[str] = set()
         self._lock = threading.Lock()
         self._started = False
@@ -95,7 +152,8 @@ class IngestPipeline:
         if self._started:
             return
         self._started = True
-        threading.Thread(target=self._chunker, name="chunker", daemon=True).start()
+        for i in range(self.chunk_workers):
+            threading.Thread(target=self._chunker, name=f"chunker-{i + 1}", daemon=True).start()
         for i in range(self.workers):
             threading.Thread(target=self._worker, name=f"embed-{i + 1}", daemon=True).start()
 
@@ -151,30 +209,55 @@ class IngestPipeline:
             self._drop(name, e)
             return None
         run.generation = generation
-        run.holds_slot = sink is None
         run.queue = sink if sink is not None else self._tasks
-        run.remaining = len(run.todo)
-        if not run.todo:
-            self._complete(run)
-            return run
-        for chunk in run.todo:
-            run.queue.put((run, chunk))
+        todo = {c.chunk_id for c in run.todo}
+        run.remaining = len(todo) + 1  # the extra one is the chunker's own, released after the loop
+        unresolved = len(todo)
+        for chunk in run.chunks:
+            if generation != self._generation_fn():
+                break  # library switched: stop cutting, the rest is dropped
+            queued = chunk.chunk_id in todo
+            if queued and sink is None:
+                self._wait_for_room()
+            try:
+                if self._extract_fn is not None:
+                    self._extract_fn(run, chunk)
+            except Exception as e:
+                logger.error("%s: extracting %s failed: %s", name, chunk.chunk_id, e)
+                with run.lock:
+                    run.pending.append(chunk)
+                if queued:
+                    unresolved -= 1
+                    self._resolve(run)
+                continue
+            if queued:
+                unresolved -= 1
+                run.queue.put((run, chunk))
+        if unresolved:  # stopped early: those chunks will never be queued
+            self._resolve(run, unresolved)
+        self._resolve(run)
         return run
+
+    def _wait_for_room(self) -> None:
+        """Hold the chunker while enough chunks are already waiting for an embedding worker."""
+        if self._tasks.qsize() < self.max_ready:
+            return
+        self._board_do("wait", f"{self._tasks.qsize()} chunks ready, waiting for the embedding pool")
+        while self._tasks.qsize() >= self.max_ready:
+            time.sleep(0.05)
+        self._board_do("busy", "cutting chunks")
 
     def _chunker(self) -> None:
         while True:
             name, clip, extra, generation = self._clips.get()
-            self._board_do("wait", f"{name} · waiting for a free slot")
-            self._slots.acquire()  # released by _complete / _release
-            self._board_do("busy", f"{name} · starting")
+            self._board_do("busy", f"{name} · planning")
             try:
                 run = self._chunk(name, clip, extra, generation)
-            except Exception:  # a bug here must not kill the thread nor leak the slot
+            except Exception:  # a bug here must not kill the thread
                 logger.exception("%s: unexpected chunker error", name)
-                self._release(name, None)
+                self._release(name)
                 run = None
             if run is None:
-                self._slots.release()
                 self._board_do("idle", f"{name} · failed")
             else:
                 self._board_do("tick")
@@ -207,12 +290,16 @@ class IngestPipeline:
                 cause = run.data.get("last_error", {}).get(chunk.chunk_id, "?")
                 self._board_do("wait", f"{what} · retry {tries + 1}/{self.attempts} in {pause:.0f}s ({cause})")
                 time.sleep(pause)
+            self.concurrency.acquire()
             self._board_do("busy", what)
             t0 = time.perf_counter()
+            outcome = None
             try:
                 self._embed_fn(run, chunk)
+                outcome = "ok"
                 self._board_do("tick")
             except Exception as e:
+                outcome = "rate_limited" if _short(e) == "429" else None
                 run.data.setdefault("last_error", {})[chunk.chunk_id] = _short(e)
                 tries += 1
                 run.attempts[chunk.chunk_id] = tries
@@ -223,12 +310,19 @@ class IngestPipeline:
                     return
                 with run.lock:
                     run.pending.append(chunk)
+            finally:
+                self._release_permit(outcome)
         self._board_do("idle", self._describe(run, chunk))
         self._resolve(run)
 
-    def _resolve(self, run: ClipRun) -> None:
+    def _release_permit(self, outcome: str | None) -> None:
+        message = self.concurrency.release(outcome)
+        if message:
+            (logger.warning if "rate limited" in message else logger.info)(message)
+
+    def _resolve(self, run: ClipRun, count: int = 1) -> None:
         with run.lock:
-            run.remaining -= 1
+            run.remaining -= count
             last = run.remaining == 0
         if last:
             self._complete(run)
@@ -253,16 +347,13 @@ class IngestPipeline:
             logger.error("%s: recording the clip failed: %s", run.name, e)
             self._safe(self._on_abort, run.name, e)
         finally:
-            self._release(run.name, run)
+            self._release(run.name)
 
     def _drop(self, name: str, error: Exception | None = None) -> None:
         """A clip that never reached the workers: tell the caller, free its name."""
         self._safe(self._on_abort, name, error)
-        self._release(name, None)
+        self._release(name)
 
-    def _release(self, name: str, run: ClipRun | None) -> None:
+    def _release(self, name: str) -> None:
         with self._lock:
             self._inflight.discard(name)
-        if run is not None and run.holds_slot:
-            run.holds_slot = False
-            self._slots.release()

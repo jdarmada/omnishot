@@ -48,16 +48,30 @@ class Chunk:
         return self.end_sec - self.start_sec
 
 
-def chunk_video(
+@dataclass
+class ChunkPlan:
+    """Every chunk of a clip, decided but not necessarily written yet."""
+
+    video_path: Path
+    chunks: list[Chunk]
+
+    def extract(self, chunk: Chunk) -> None:
+        """Write the chunk's file unless a valid one is already there."""
+        if not _has_video_stream(chunk.path):
+            _ffmpeg_extract(self.video_path, chunk.path, chunk.start_sec, chunk.end_sec)
+
+
+def plan_video(
     video_path: Path,
     out_dir: Path,
     min_scene_len_sec: float = 1.5,
     on_progress: Callable[[str, int, int], None] | None = None,
-) -> list[Chunk]:
-    """Write up to ``MAX_WINDOWS`` representative windows per scene to out_dir.
+) -> ChunkPlan:
+    """Detect scenes and decide the windows of a clip; no chunk file is written.
 
-    ``on_progress(stage, done, total)`` is told when scene detection starts and after each
-    chunk file is written (``total`` is 0 while it is not known yet).
+    The total is known as soon as this returns, so a caller can embed the first chunks
+    while the others are still being cut (``ChunkPlan.extract``).
+    ``on_progress(stage, done, total)`` is told when scene detection starts.
     """
     notify = on_progress or (lambda stage, done, total: None)
     clip_id = video_path.stem
@@ -88,8 +102,7 @@ def chunk_video(
     if not ranges:
         ranges = [(0.0, total if total is not None else _duration(video_path))]
 
-    # Plan every window first, so the total is known before any embedding starts.
-    plan: list[tuple[int, float, float, list[tuple[int, float, float, str]]]] = []
+    chunks: list[Chunk] = []
     for i, (start, end) in enumerate(ranges):
         windows = scene_windows(start, end)
         kept = []
@@ -100,30 +113,14 @@ def chunk_video(
             if first_frame >= end_frame:
                 continue
             kept.append((j, window_start, window_end, _position(j, len(windows))))
-        if kept:
-            plan.append((i, start, end, kept))
-    logger.info(
-        "%s 🎞️  %d scenes %s → %d chunks to embed",
-        prefix, len(ranges), "loaded from cache" if from_cache else "detected",
-        sum(len(kept) for *_, kept in plan),
-    )
-
-    chunks: list[Chunk] = []
-    planned = sum(len(kept) for *_, kept in plan)
-    notify("extracting chunks", 0, planned)
-    for i, start, end, kept in plan:
-        scene_chunks: list[Chunk] = []
+        scene_chunks = []
         for j, window_start, window_end, position in kept:
             chunk_id = f"{clip_id}__{i:03d}__{j:02d}"
-            chunk_path = clip_dir / f"{chunk_id}.mp4"
-            if not _has_video_stream(chunk_path):
-                _ffmpeg_extract(video_path, chunk_path, window_start, window_end)
-            notify("extracting chunks", len(chunks) + len(scene_chunks) + 1, planned)
             scene_chunks.append(
                 Chunk(
                     clip_id=clip_id,
                     chunk_id=chunk_id,
-                    path=chunk_path,
+                    path=clip_dir / f"{chunk_id}.mp4",
                     start_sec=window_start,
                     end_sec=window_end,
                     strategy=CHUNKING_VERSION,
@@ -133,6 +130,8 @@ def chunk_video(
                     position=position,
                 )
             )
+        if not scene_chunks:
+            continue
         chunks.extend(scene_chunks)
         logger.debug(
             "%s · Shot %02d · %s → %s · duration %gs",
@@ -145,7 +144,31 @@ def chunk_video(
             video_path.name, i + 1,
             max(0.0, end - start - sum(chunk.duration for chunk in scene_chunks)),
         )
-    return chunks
+    logger.info(
+        "%s 🎞️  %d scenes %s → %d chunks to embed",
+        prefix, len(ranges), "loaded from cache" if from_cache else "detected", len(chunks),
+    )
+    return ChunkPlan(video_path, chunks)
+
+
+def chunk_video(
+    video_path: Path,
+    out_dir: Path,
+    min_scene_len_sec: float = 1.5,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> list[Chunk]:
+    """Write up to ``MAX_WINDOWS`` representative windows per scene to out_dir.
+
+    ``on_progress(stage, done, total)`` is told when scene detection starts and after each
+    chunk file is written.
+    """
+    notify = on_progress or (lambda stage, done, total: None)
+    plan = plan_video(video_path, out_dir, min_scene_len_sec, on_progress)
+    notify("extracting chunks", 0, len(plan.chunks))
+    for n, chunk in enumerate(plan.chunks, start=1):
+        plan.extract(chunk)
+        notify("extracting chunks", n, len(plan.chunks))
+    return plan.chunks
 
 
 def scene_windows(start: float, end: float) -> list[tuple[float, float]]:

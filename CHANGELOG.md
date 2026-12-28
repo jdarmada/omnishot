@@ -13,13 +13,29 @@ All notable changes to this project are documented here. The format follows
   split in halves) instead of at most three; the chunking version is now
   `scene-windows-v2`, so existing libraries are re-embedded. Detected scenes
   are cached per source file
-- **Threaded ingestion pipeline**: one chunker thread (scenes and chunks, one clip
-  ahead of the embedding one), a pool of embedding workers (`EMBED_WORKERS`,
-  default 3) and a single indexer thread that sends each finished clip to the four
-  indexes in bulks of 100 (`BULK_SIZE`). The Jina client keeps one HTTP session per
+- **Threaded ingestion pipeline**: chunker threads (scenes and chunks), a pool of
+  embedding workers (`EMBED_WORKERS`, default 3) and a single indexer thread that
+  sends the four indexes bulks of 100 (`BULK_SIZE`). The Jina client keeps one HTTP session per
   thread and honours `Retry-After` on 429. The monitor shows one line per thread,
   grouped by pool (CHUNKER, EMBED, INDEXER), with each pool's busy threads, queue
   and throughput; `/api/progress` serves the same data under `pools`
+- **Throughput measured while running**: the rate of each pool (monitor and web panel)
+  is the work done over the last minute of *running* time; waiting for work, for a retry or
+  for a free slot no longer dilutes it, and it holds steady while a pool is idle. The
+  indexer is "running" only while a bulk request is out, and counts documents
+- **Streaming chunker**: a clip is planned first (scenes and windows), then each chunk
+  file is written and queued for embedding right away, so the embedding pool never waits
+  for a whole video. The chunkers pause only while `CHUNK_QUEUE` (default 200) chunks
+  wait for a worker. Their number follows the CPU count (`CHUNK_WORKERS` overrides it);
+  `CHUNK_LOOKAHEAD` is gone
+- **Self-throttling embedding pool**: `EMBED_WORKERS` is now a ceiling; a rate limit
+  halves the simultaneous Jina requests, which then creep back up after a streak of
+  successes
+- **Continuous-batching indexer**: embedded chunks are buffered and sent to the four
+  indexes in full bulks (across clips) when `BULK_SIZE` are waiting, after `FLUSH_IDLE`
+  seconds (default 5) without news, or after `FLUSH_MAX_AGE` seconds (default 30).
+  Chunks are searchable before their video is finished; the manifest is committed once per
+  flush, with a clip flagged `incomplete` until it is done
 - **One folder per clip, one file per embedding**: `chunks/<clip>/` holds the
   chunk videos, the scene cache and one JSON vector per chunk, each written
   atomically as soon as Jina answers, so a stopped run resumes where it was.
