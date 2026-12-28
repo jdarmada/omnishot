@@ -7,9 +7,11 @@ indexed unit short enough that those frames actually cover the shot.
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import math
+import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,10 +19,14 @@ from pathlib import Path
 
 from scenedetect import AdaptiveDetector, detect
 
-from .ingest_logging import timestamp, window_description
+from .ingest_logging import format_duration, timestamp, window_description
 
-CHUNKING_VERSION = "scene-windows-v1"
+CHUNKING_VERSION = "scene-windows-v2"
+WINDOW_SEC = 3.0  # longest chunk handed to the embedding model
+MAX_WINDOWS = 10  # most chunks one scene can produce
 logger = logging.getLogger("omnishot")
+# PySceneDetect's own "Detecting scenes..." line carries no clip name; we log ours.
+logging.getLogger("pyscenedetect").setLevel(logging.WARNING)
 
 
 @dataclass
@@ -46,43 +52,62 @@ def chunk_video(
     out_dir: Path,
     min_scene_len_sec: float = 1.5,
 ) -> list[Chunk]:
-    """Write up to three representative windows per scene to out_dir."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Write up to ``MAX_WINDOWS`` representative windows per scene to out_dir."""
     clip_id = video_path.stem
-    fingerprint = _source_fingerprint(video_path)
+    clip_dir = prepare_clip_dir(video_path, out_dir)
     frame_rate = _frame_rate(video_path)
 
-    scenes = detect(
-        str(video_path),
-        AdaptiveDetector(
-            adaptive_threshold=3.0,
-            min_scene_len=int(min_scene_len_sec * 24),
-        ),
-    )
-    ranges = [(s.get_seconds(), e.get_seconds()) for s, e in scenes]
+    try:
+        total = _duration(video_path)
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        total = None  # label only; the fallback below re-probes if it is needed
+    label = f" [{format_duration(total)}]" if total is not None else ""
+    prefix = f"{video_path.name}{label}"
+    cache_file = clip_dir / ".scenes.json"
+    ranges = _load_scenes(cache_file, min_scene_len_sec)
+    from_cache = ranges is not None
+    if ranges is None:
+        logger.info("%s 🔍 Detecting scenes...", prefix)
+        scenes = detect(
+            str(video_path),
+            AdaptiveDetector(
+                adaptive_threshold=3.0,
+                min_scene_len=int(min_scene_len_sec * 24),
+            ),
+        )
+        ranges = [(s.get_seconds(), e.get_seconds()) for s, e in scenes]
+        _save_scenes(cache_file, min_scene_len_sec, ranges)
     if not ranges:
-        ranges = [(0.0, _duration(video_path))]
+        ranges = [(0.0, total if total is not None else _duration(video_path))]
 
-    chunks: list[Chunk] = []
+    # Plan every window first, so the total is known before any embedding starts.
+    plan: list[tuple[int, float, float, list[tuple[int, float, float, str]]]] = []
     for i, (start, end) in enumerate(ranges):
         windows = scene_windows(start, end)
-        if not windows:
-            continue
-        positions = {
-            1: ("full",),
-            2: ("start", "end"),
-            3: ("start", "middle", "end"),
-        }[len(windows)]
-        scene_chunks: list[Chunk] = []
+        kept = []
         for j, (window_start, window_end) in enumerate(windows):
             # A fractional tail can end before the next source frame exists.
             first_frame = math.ceil(window_start * frame_rate - 1e-7)
             end_frame = math.ceil(window_end * frame_rate - 1e-7)
             if first_frame >= end_frame:
                 continue
-            chunk_id = f"{clip_id}__{CHUNKING_VERSION}__{fingerprint}__{i:03d}__{j:02d}"
-            chunk_path = out_dir / f"{chunk_id}.mp4"
-            _ffmpeg_extract(video_path, chunk_path, window_start, window_end)
+            kept.append((j, window_start, window_end, _position(j, len(windows))))
+        if kept:
+            plan.append((i, start, end, kept))
+    logger.info(
+        "%s 🎞️  %d scenes %s → %d chunks to embed",
+        prefix, len(ranges), "loaded from cache" if from_cache else "detected",
+        sum(len(kept) for *_, kept in plan),
+    )
+
+    chunks: list[Chunk] = []
+    for i, start, end, kept in plan:
+        scene_chunks: list[Chunk] = []
+        for j, window_start, window_end, position in kept:
+            chunk_id = f"{clip_id}__{i:03d}__{j:02d}"
+            chunk_path = clip_dir / f"{chunk_id}.mp4"
+            if not _has_video_stream(chunk_path):
+                _ffmpeg_extract(video_path, chunk_path, window_start, window_end)
             scene_chunks.append(
                 Chunk(
                     clip_id=clip_id,
@@ -94,17 +119,17 @@ def chunk_video(
                     scene_index=i,
                     scene_start_sec=start,
                     scene_end_sec=end,
-                    position=positions[j],
+                    position=position,
                 )
             )
         chunks.extend(scene_chunks)
-        logger.info(
+        logger.debug(
             "%s · Shot %02d · %s → %s · duration %gs",
             video_path.name, i + 1, timestamp(start), timestamp(end), end - start,
         )
         for chunk in scene_chunks:
-            logger.info("%s · %s", video_path.name, window_description(chunk))
-        logger.info(
+            logger.debug("%s · %s", video_path.name, window_description(chunk))
+        logger.debug(
             "%s · Shot %02d · skipped: %gs",
             video_path.name, i + 1,
             max(0.0, end - start - sum(chunk.duration for chunk in scene_chunks)),
@@ -113,18 +138,48 @@ def chunk_video(
 
 
 def scene_windows(start: float, end: float) -> list[tuple[float, float]]:
-    """Return chronological, nonoverlapping scene windows of at most 3 seconds."""
+    """Return chronological, nonoverlapping windows covering a scene's key moments.
+
+    A scene of at most ``WINDOW_SEC`` is kept whole. A longer one yields
+    ``min(MAX_WINDOWS, max(2, floor(duration / WINDOW_SEC)))`` windows of
+    ``min(WINDOW_SEC, duration / n)`` seconds, spread evenly from the first to the
+    last instant; the gaps between them are skipped.
+    """
     if not math.isfinite(start) or not math.isfinite(end) or end <= start:
         return []
     duration = end - start
-    if duration <= 3:
+    if duration <= WINDOW_SEC:
         return [(start, end)]
-    if duration <= 6:
-        return [(start, start + 3), (start + 3, end)]
-    if duration <= 9:
-        return [(start, start + 3), (start + 3, end - 3), (end - 3, end)]
-    middle_start = start + (duration - 3) / 2
-    return [(start, start + 3), (middle_start, middle_start + 3), (end - 3, end)]
+    n = min(MAX_WINDOWS, max(2, math.floor(duration / WINDOW_SEC)))
+    size = min(WINDOW_SEC, duration / n)
+    step = (duration - size) / (n - 1)
+    windows = [(start + k * step, start + k * step + size) for k in range(n)]
+    windows[-1] = (end - size, end)  # no float drift on the last window
+    return windows
+
+
+def _position(index: int, count: int) -> str:
+    """Label of window ``index`` among ``count`` windows of one scene."""
+    if count == 1:
+        return "full"
+    if index == 0:
+        return "start"
+    return "end" if index == count - 1 else "middle"
+
+
+def _load_scenes(path: Path, min_scene_len_sec: float) -> list[tuple[float, float]] | None:
+    """Scene ranges saved by a previous run on the same source, if any."""
+    try:
+        data = json.loads(path.read_text())
+        if data["min_scene_len_sec"] != min_scene_len_sec:
+            return None
+        return [(float(a), float(b)) for a, b in data["ranges"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_scenes(path: Path, min_scene_len_sec: float, ranges: list[tuple[float, float]]) -> None:
+    path.write_text(json.dumps({"min_scene_len_sec": min_scene_len_sec, "ranges": ranges}))
 
 
 def _duration(path: Path) -> float:
@@ -143,9 +198,46 @@ def _duration(path: Path) -> float:
     return float(out.strip())
 
 
-def _source_fingerprint(path: Path) -> str:
+def _source_key(path: Path) -> str:
+    """Identity of the source file's content, as far as size and mtime tell."""
     stat = path.stat()
-    return hashlib.sha256(f"{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:12]
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+class ClipNameCollision(RuntimeError):
+    """Two different library files would share one chunk folder (same file name)."""
+
+
+def prepare_clip_dir(video_path: Path, out_dir: Path) -> Path:
+    """Return ``out_dir/<clip name>``, emptied if it holds chunks of another source.
+
+    Chunk ids carry no version or fingerprint, so the folder's ``.source.json`` is
+    what tells stale chunks and embeddings from valid ones: when the source file
+    changed (size/mtime) or the chunking version moved on, everything in the folder
+    is dropped and rebuilt. A folder without that file (embeddings restored from
+    Elasticsearch) is adopted as is.
+    """
+    clip_dir = out_dir / video_path.stem
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = clip_dir / ".source.json"
+    wanted = {"key": _source_key(video_path), "chunking_version": CHUNKING_VERSION}
+    try:
+        saved = json.loads(meta_file.read_text())
+    except (OSError, ValueError):
+        saved = None
+    if saved is not None and {k: saved.get(k) for k in wanted} != wanted:
+        other = Path(saved.get("source", ""))
+        if other != video_path and other.is_file():
+            raise ClipNameCollision(
+                f"{video_path} and {other} share the name {video_path.stem!r}; rename one of them"
+            )
+        logger.info("%s: source or chunking changed, dropping its old chunks", video_path.name)
+        shutil.rmtree(clip_dir)
+        clip_dir.mkdir(parents=True)
+    tmp = meta_file.with_name(".source.json.tmp")
+    tmp.write_text(json.dumps({**wanted, "source": str(video_path)}))
+    os.replace(tmp, meta_file)
+    return clip_dir
 
 
 def _frame_rate(path: Path) -> float:
@@ -161,7 +253,40 @@ def _frame_rate(path: Path) -> float:
     return rate
 
 
+def _has_video_stream(path: Path) -> bool:
+    """True when ``path`` is a readable file holding a video stream.
+
+    Guards the reuse of chunk files left by an interrupted run (a stopped backend
+    can leave an mp4 header with no stream, which no later retry would repair).
+    """
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return "video" in out
+
+
 def _ffmpeg_extract(src: Path, dst: Path, start: float, end: float) -> None:
+    """Cut ``[start, end]`` of ``src`` into ``dst``, atomically.
+
+    ffmpeg writes a sibling temp file that is renamed on success, so ``dst`` is
+    either complete or absent, never a partial file.
+    """
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    try:
+        _run_ffmpeg_extract(src, tmp, start, end)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _run_ffmpeg_extract(src: Path, dst: Path, start: float, end: float) -> None:
     subprocess.run(
         [
             "ffmpeg",

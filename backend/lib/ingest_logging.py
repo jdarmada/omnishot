@@ -16,6 +16,22 @@ def timestamp(seconds: float) -> str:
     return f"{prefix}{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
 
 
+def format_duration(seconds: float) -> str:
+    """Compact human duration: ``850ms``, ``4.2s``, ``2m15s`` or ``1h02m03s``."""
+    if seconds < 1:
+        return f"{round(seconds * 1000)}ms"
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    total = round(seconds)
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
 def window_description(chunk: Any) -> str:
     """Describe an emitted window using its original shot and planned position."""
     shot = getattr(chunk, "scene_index", 0) + 1

@@ -8,7 +8,7 @@ import pytest
 from scripts import ingest
 
 
-def test_remove_obsolete_chunks_keeps_retained_and_external_files(tmp_path):
+def test_remove_obsolete_chunks_keeps_retained_and_external_files(monkeypatch, tmp_path):
     chunks_dir = tmp_path / "chunks"
     chunks_dir.mkdir()
     old = chunks_dir / "old.mp4"
@@ -22,8 +22,8 @@ def test_remove_obsolete_chunks_keeps_retained_and_external_files(tmp_path):
         "chunk_paths": {"old": str(old), "external": str(external), "new": str(retained)},
     }
     deleted = []
-    es = SimpleNamespace(delete=lambda **kwargs: deleted.append(kwargs["id"]))
-    ingest.remove_obsolete_chunks(es, "test", previous, [SimpleNamespace(chunk_id="new")], chunks_dir)
+    monkeypatch.setattr(ingest, "delete_ids", lambda es, index, ids: deleted.extend(ids))
+    ingest.remove_obsolete_chunks(None, ["test"], previous, [SimpleNamespace(chunk_id="new")], chunks_dir)
     assert set(deleted) == {"old", "external"}
     assert not old.exists()
     assert retained.exists()
@@ -48,16 +48,17 @@ def test_batch_replaces_legacy_embeddings_and_manifest(monkeypatch, tmp_path, pa
     cache_path = chunks_dir / "cache.json"
     cache_path.write_text(json.dumps({
         "ski__scene__000": [99.0],
-        "ski__scene-windows-v1__000__00": [77.0],
+        "ski__000__00": [77.0],
     }))
     chunk = SimpleNamespace(
-        chunk_id="ski__scene-windows-v1__000__00", clip_id="ski", path=chunks_dir / "new.mp4",
+        chunk_id="ski__000__00", clip_id="ski", path=chunks_dir / "new.mp4",
         start_sec=0.0, end_sec=3.0, duration=3.0, strategy=ingest.CHUNKING_VERSION,
     )
     events = []
-    es = SimpleNamespace(
-        delete=lambda **kwargs: events.append(("delete", kwargs["id"])),
-        indices=SimpleNamespace(refresh=lambda **kwargs: None),
+    es = SimpleNamespace(indices=SimpleNamespace(refresh=lambda **kwargs: None))
+    monkeypatch.setattr(ingest, "VARIANTS", ingest.VARIANTS[:1])  # one index keeps the event log readable
+    monkeypatch.setattr(
+        ingest, "delete_ids", lambda es, index, ids: events.extend(("delete", i) for i in ids)
     )
     monkeypatch.setattr(ingest, "es_client", lambda: es)
     monkeypatch.setattr(ingest, "create_index", lambda *args, **kwargs: None)
@@ -91,7 +92,7 @@ def test_batch_replaces_legacy_embeddings_and_manifest(monkeypatch, tmp_path, pa
         assert old.exists()
         # A source edit must not strand documents committed by the first request.
         clip.write_bytes(b"changed source")
-        chunk.chunk_id = "ski__scene-windows-v1__changed-source__000__00"
+        chunk.chunk_id = "ski__001__00"
         ingest.main()
         assert events[:4] == [
             ("embed", first_id), ("index", first_id), ("embed", chunk.chunk_id), ("index", chunk.chunk_id),

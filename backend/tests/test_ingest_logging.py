@@ -72,41 +72,55 @@ def _mock_extraction(monkeypatch, tmp_path, ranges):
 def test_scene_metadata_and_logs_use_original_offsets(monkeypatch, tmp_path, caplog):
     ranges = [(0, 2.5), (2.5, 2.5), (24, 36), (40, 44)]
     source, extract = _mock_extraction(monkeypatch, tmp_path, ranges)
-    with caplog.at_level(logging.INFO, logger="omnishot"):
+    with caplog.at_level(logging.DEBUG, logger="omnishot"):
         chunks = chunking.chunk_video(source, tmp_path / "chunks")
 
     assert [(c.scene_index, c.position) for c in chunks] == [
-        (0, "full"), (2, "start"), (2, "middle"), (2, "end"), (3, "start"), (3, "end"),
+        (0, "full"), (2, "start"), (2, "middle"), (2, "middle"), (2, "end"), (3, "start"), (3, "end"),
     ]
     for chunk in chunks:
         assert (chunk.scene_start_sec, chunk.scene_end_sec) == ranges[chunk.scene_index]
-    assert extract.call_count == 6
+    assert extract.call_count == 7
     messages = caplog.messages
     assert "sample.mp4 · Shot 01 · full · 00:00.000 → 00:02.500 · 2.5s" in messages
     assert "sample.mp4 · Shot 03 · 00:24.000 → 00:36.000 · duration 12s" in messages
-    assert "sample.mp4 · Shot 03 · middle · 00:28.500 → 00:31.500 · 3s" in messages
-    assert "sample.mp4 · Shot 04 · end · 00:43.000 → 00:44.000 · 1s" in messages
-    assert "sample.mp4 · Shot 03 · skipped: 3s" in messages
+    assert "sample.mp4 · Shot 03 · middle · 00:27.000 → 00:30.000 · 3s" in messages
+    assert "sample.mp4 · Shot 04 · end · 00:42.000 → 00:44.000 · 2s" in messages
+    assert "sample.mp4 · Shot 03 · skipped: 0s" in messages
     assert "sample.mp4 · Shot 01 · skipped: 0s" in messages
     assert not any("Shot 02" in message for message in messages)
     assert window_summary(chunks) == (
-        "3 shots · 6 windows · full: 1 · start: 2 · middle: 1 · end: 2 · indexed: 15.5s"
+        "3 shots · 7 windows · full: 1 · start: 2 · middle: 2 · end: 2 · indexed: 18.5s"
     )
 
 
-def test_frameless_tail_retains_planned_start_label(monkeypatch, tmp_path, caplog):
-    source, extract = _mock_extraction(monkeypatch, tmp_path, [(50.01, 53.02)])
-    with caplog.at_level(logging.INFO, logger="omnishot"):
+def test_scene_without_a_source_frame_is_skipped(monkeypatch, tmp_path, caplog):
+    source, extract = _mock_extraction(monkeypatch, tmp_path, [(50.01, 50.02), (60, 63)])
+    with caplog.at_level(logging.DEBUG, logger="omnishot"):
         chunks = chunking.chunk_video(source, tmp_path / "chunks")
 
-    assert len(chunks) == extract.call_count == 1
-    assert chunks[0].position == "start"
-    assert chunks[0].scene_end_sec == 53.02
-    assert "sample.mp4 · Shot 01 · start · 00:50.010 → 00:53.010 · 3s" in caplog.messages
-    assert "sample.mp4 · Shot 01 · skipped: 0.01s" in caplog.messages
+    assert [(c.scene_index, c.position) for c in chunks] == [(1, "full")]
+    assert extract.call_count == 1
+    assert not any("Shot 01" in message for message in caplog.messages)
     assert window_summary(chunks) == (
-        "1 shots · 1 windows · full: 0 · start: 1 · middle: 0 · end: 0 · indexed: 3s"
+        "1 shots · 1 windows · full: 1 · start: 0 · middle: 0 · end: 0 · indexed: 3s"
     )
+
+
+def test_scene_detection_progress_names_the_video(monkeypatch, tmp_path, caplog):
+    source, _ = _mock_extraction(monkeypatch, tmp_path, [(0, 2), (2, 5)])
+    monkeypatch.setattr(chunking, "_duration", Mock(return_value=135.0))
+    with caplog.at_level(logging.INFO, logger="omnishot"):
+        chunking.chunk_video(source, tmp_path / "chunks")
+    assert f"{source.name} [2m15s] 🔍 Detecting scenes..." in caplog.messages
+    assert f"{source.name} [2m15s] 🎞️  2 scenes detected → 2 chunks to embed" in caplog.messages
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="omnishot"):
+        chunking.chunk_video(source, tmp_path / "chunks")
+    assert chunking.detect.call_count == 1  # second run reads the saved scenes
+    assert f"{source.name} [2m15s] 🎞️  2 scenes loaded from cache → 2 chunks to embed" in caplog.messages
+    assert not any("Detecting scenes" in m for m in caplog.messages)
 
 
 def test_invalid_scenes_do_not_log_durations(monkeypatch, tmp_path, caplog):
@@ -117,4 +131,4 @@ def test_invalid_scenes_do_not_log_durations(monkeypatch, tmp_path, caplog):
         chunks = chunking.chunk_video(source, tmp_path / "chunks")
     assert chunks == []
     extract.assert_not_called()
-    assert caplog.messages == []
+    assert not [m for m in caplog.messages if "Shot" in m or "duration" in m]
