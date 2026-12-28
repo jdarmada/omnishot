@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format follows
   thread and honours `Retry-After` on 429. The monitor shows one line per thread,
   grouped by pool (CHUNKER, EMBED, INDEXER), with each pool's busy threads, queue
   and throughput; `/api/progress` serves the same data under `pools`
+- **Pipeline panel in the web app**: a "pipeline" toggle in the status line shows the
+  library bar, the clip being embedded with its chunk map and one line per thread
+  grouped by pool, from `/api/progress`
 - **Throughput measured while running**: the rate of each pool (monitor and web panel)
   is the work done over the last minute of *running* time; waiting for work, for a retry or
   for a free slot no longer dilutes it, and it holds steady while a pool is idle. The
@@ -60,6 +63,11 @@ All notable changes to this project are documented here. The format follows
   described by its storage (`float32`, `int8`, `bit`) and its search strategy. Recreate
   `broll-hnsw` to pick up the new mapping; the local embedding cache re-fills it without
   calling Jina
+- **Index cards and web polish**: index cards on several lines, with progress measured
+  against the whole library (`chunks_expected`, a `≈` estimate until every video is known),
+  a "clips 50 / 79" counter, video thumbnails showing the middle of the chunk, the chunk used
+  by "≈ More" shown like a reference image, "clear" returning to the latest additions, and a
+  fix for "More matching scenes" not collapsing
 - **One folder per clip, one file per embedding**: `chunks/<clip>/` holds the
   chunk videos, the scene cache and one JSON vector per chunk, each written
   atomically as soon as Jina answers, so a stopped run resumes where it was.

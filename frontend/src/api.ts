@@ -9,16 +9,30 @@ export interface Hit {
   more_matches?: number;
 }
 
+/** What the Debug tab shows about a search: the Elasticsearch request and response, vector abbreviated. */
+export interface DebugInfo {
+  index: string;
+  query: Record<string, unknown>;
+  search_ms: number;
+  chunks_found: number;
+  clips_shown: number;
+  elasticsearch: { request: unknown; response: unknown };
+}
+
 export interface SearchResponse {
   hits: Hit[];
   embed_ms: number;
   search_ms: number;
   qid?: string;
+  /** More clips may exist beyond the ones returned (the search was cut at its depth). */
+  has_more?: boolean;
+  debug?: DebugInfo;
 }
 
 export interface IndexStatus {
   id: string;
   label: string;
+  storage: string;
   description: string;
   index: string;
   state: string;
@@ -106,7 +120,11 @@ export interface StatsResponse {
 
 export interface StatusResponse {
   indexes: IndexStatus[];
+  /** Chunks the whole library should end up with (an estimate while videos are still unseen). */
+  chunks_expected: number;
   clips: number;
+  /** Videos in the library folder (embedded or not). */
+  library_total: number;
   chunks: number;
   state: string;
   current: string | null;
@@ -159,7 +177,7 @@ export async function setLibrary(path: string): Promise<LibraryResponse> {
   return r.json();
 }
 
-export async function searchText(query: string, k = 9): Promise<SearchResponse> {
+export async function searchText(query: string, k = 30): Promise<SearchResponse> {
   const r = await fetch("/api/search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -169,7 +187,7 @@ export async function searchText(query: string, k = 9): Promise<SearchResponse> 
   return r.json();
 }
 
-export async function searchImage(image_b64: string, k = 9): Promise<SearchResponse> {
+export async function searchImage(image_b64: string, k = 30): Promise<SearchResponse> {
   const r = await fetch("/api/search_image", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -232,4 +250,32 @@ export async function revealClip(chunkId: string): Promise<boolean> {
     method: "POST",
   });
   return r.ok;
+}
+
+/** Online home of the chunk's source (YouTube at the right second), or null when it is only local. */
+export async function fetchSourceLink(chunkId: string): Promise<string | null> {
+  const r = await fetch(`/api/source_link/${encodeURIComponent(chunkId)}`);
+  if (!r.ok) return null;
+  return (await r.json()).url ?? null;
+}
+
+/** The next clips of a search: same query, leaving out the clips already fetched. */
+export async function searchMore(
+  qid: string,
+  clipIds: string[],
+  excludeChunk: string | null,
+): Promise<SearchResponse> {
+  const r = await fetch("/api/search_more", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      qid,
+      clip_ids: clipIds,
+      exclude_chunk: excludeChunk,
+      index: selectedIndex,
+      pick: selectedPick,
+    }),
+  });
+  if (!r.ok) throw new Error(await parseError(r));
+  return r.json();
 }

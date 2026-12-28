@@ -299,6 +299,11 @@ button.image:disabled {
   cursor: wait;
 }
 
+/* An author `display` rule beats the UA's [hidden]; make hidden always win. */
+[hidden] {
+  display: none !important;
+}
+
 .scenes {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -423,6 +428,25 @@ button.image:disabled {
   color: var(--muted);
 }
 
+.index-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  margin: 6px 0 0;
+}
+
+.index-meta dt {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 10px;
+}
+
+.index-meta dd {
+  margin: 0;
+  text-align: right;
+  color: var(--ink);
+}
+
 .index-lat {
   font-size: 11px;
   color: var(--good);
@@ -490,6 +514,21 @@ button.image:disabled {
 .querychip img {
   height: 44px;
   border: 2px solid var(--ink);
+}
+
+.querychip video {
+  display: none;
+  height: 44px;
+  border: 2px solid var(--ink);
+  cursor: pointer;
+}
+
+.querychip.by-video img {
+  display: none;
+}
+
+.querychip.by-video video {
+  display: block;
 }
 
 .querychip span {
@@ -769,4 +808,219 @@ button.image:disabled {
 .statbar div {
   height: 100%;
   background: var(--accent);
+}
+
+/* Pipeline panel: one line per thread, grouped by pool */
+.statusline .log-toggle + .log-toggle {
+  margin-left: 6px;
+}
+
+.pipeline {
+  margin: -8px 0 30px;
+  padding: 14px 16px;
+  border: 2px solid var(--ink);
+  background: var(--paper-2);
+  font-size: 12px;
+}
+
+.pl-pool,
+.pl-clip {
+  margin-top: 14px;
+}
+
+.pl-pool-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.pl-pool-head span,
+.pl-none,
+.pl-next {
+  color: var(--muted);
+}
+
+.pl-bar {
+  display: block;
+  height: 6px;
+  background: var(--border);
+  margin: 4px 0 8px;
+}
+
+.pl-bar span {
+  display: block;
+  height: 100%;
+  background: var(--good);
+  transition: width 0.4s;
+}
+
+.pl-thread {
+  display: grid;
+  grid-template-columns: 9ch 2ch 1fr auto;
+  gap: 8px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border);
+}
+
+.pl-thread.busy {
+  border-left-color: var(--good);
+}
+
+.pl-thread.wait {
+  border-left-color: #c58a12;
+  color: #8a6209;
+}
+
+.pl-thread.error {
+  border-left-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.pl-thread.idle {
+  color: var(--muted);
+}
+
+.pl-task {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-time {
+  color: var(--muted);
+}
+
+.pl-map {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.pl-scene {
+  display: flex;
+  gap: 2px;
+}
+
+.pl-scene i {
+  width: 8px;
+  height: 12px;
+  background: var(--border);
+}
+
+.pl-scene i.embedding {
+  background: #c58a12;
+}
+
+.pl-scene i.done {
+  background: var(--good);
+}
+
+.pl-scene i.cached {
+  background: #8fb89c;
+}
+
+.pl-scene i.failed {
+  background: var(--accent);
+}
+
+/* Load the next page of results */
+.show-more {
+  display: block;
+  margin: 22px auto 0;
+  font: inherit;
+  font-weight: 700;
+  background: var(--paper);
+  color: var(--ink);
+  border: 2px solid var(--ink);
+  box-shadow: 4px 4px 0 var(--ink);
+  padding: 10px 18px;
+  cursor: pointer;
+}
+
+.show-more:hover {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+/* Debug tab */
+.dbg-summary {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 0 0 18px;
+  font-size: 12px;
+}
+
+.dbg-summary dt {
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 10px;
+}
+
+.dbg-summary dd {
+  margin: 0;
+}
+
+.dbg-block {
+  border: 2px solid var(--ink);
+  margin-bottom: 14px;
+  background: var(--paper);
+}
+
+.dbg-block summary {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  background: var(--paper-2);
+}
+
+.dbg-block summary span {
+  color: var(--muted);
+  flex: 1;
+}
+
+.dbg-copy {
+  font: inherit;
+  font-size: 10px;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 8px;
+}
+
+.dbg-copy:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.dbg-block pre {
+  margin: 0;
+  padding: 12px;
+  max-height: 480px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.j-key {
+  color: #7a4b9a;
+}
+
+.j-str {
+  color: var(--good);
+}
+
+.j-num {
+  color: var(--accent);
+}
+
+.j-lit {
+  color: #1d6fa5;
 }

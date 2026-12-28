@@ -17,6 +17,7 @@
       <nav class="nav">
         <button type="button" class="navbtn active" data-view="search">Search</button>
         <button type="button" class="navbtn" data-view="stats">Stats</button>
+        <button type="button" class="navbtn" data-view="debug">Debug</button>
       </nav>
 
       <div id="search-view">
@@ -64,7 +65,8 @@
       </div>
       <div class="querychip" id="querychip">
         <img id="qimg" alt="reference image" />
-        <span>searching by image</span>
+        <video id="qvideo" muted loop playsinline preload="metadata" title="The chunk used as the query"></video>
+        <span id="qlabel">searching by image</span>
         <button type="button" id="clear-image">clear</button>
       </div>
 
@@ -73,8 +75,11 @@
         <span>chunks <strong id="s-chunks">0</strong></span>
         <span id="s-state"></span>
         <span id="s-lat"></span>
+        <button type="button" class="log-toggle" id="pipeline-toggle">pipeline ▾</button>
         <button type="button" class="log-toggle" id="log-toggle">log ▾</button>
       </div>
+
+      <div class="pipeline" id="pipeline" hidden></div>
 
       <div class="indexes" id="indexes" role="radiogroup" aria-label="Search index"></div>
 
@@ -84,6 +89,7 @@
 
       <div class="grid-header" id="grid-header" hidden>Latest additions</div>
       <div class="grid" id="grid"></div>
+      <button type="button" class="show-more" id="show-more" hidden></button>
       <div class="empty" id="empty">
         <div>Link a folder of footage to get started.</div>
         <div class="hint">
@@ -94,6 +100,7 @@
       </div>
 
       <div id="stats-view" hidden></div>
+      <div id="debug-view" hidden></div>
     </div>
     <div class="modal" id="player-modal" hidden>
       <div class="modal-inner">

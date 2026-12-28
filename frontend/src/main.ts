@@ -1,4 +1,6 @@
 import "./style.css";
+import { renderDebug } from "./debug";
+import { fetchProgress, renderPipeline } from "./pipeline";
 import {
   compareIndexes,
   fetchClipMatches,
@@ -8,13 +10,16 @@ import {
   getPick,
   getSelectedIndex,
   pickAndSetLibrary,
+  fetchSourceLink,
   revealClip,
   searchImage,
+  searchMore,
   searchSimilar,
   searchText,
   setPick,
   setSelectedIndex,
   type CompareResponse,
+  type DebugInfo,
   type Hit,
   type IndexStatus,
   type SceneMode,
@@ -38,13 +43,19 @@ const gridHeader = $("grid-header");
 const empty = $("empty");
 const eventsEl = $("events");
 const logToggle = $<HTMLButtonElement>("log-toggle");
+const pipelineEl = $("pipeline");
+const pipelineToggle = $<HTMLButtonElement>("pipeline-toggle");
 const indexesEl = $("indexes");
 const compareBtn = $<HTMLButtonElement>("compare-btn");
 const compareEl = $("compare");
 const searchView = $("search-view");
 const statsView = $("stats-view");
+const debugView = $("debug-view");
+const showMore = $<HTMLButtonElement>("show-more");
 const queryChip = $("querychip");
 const qImg = $<HTMLImageElement>("qimg");
+const qVideo = $<HTMLVideoElement>("qvideo");
+const qLabel = $("qlabel");
 const searchRow = $("searchrow");
 const latEl = $("s-lat");
 const playerModal = $("player-modal");
@@ -60,6 +71,13 @@ let lastQid: string | null = null;
 // Last search latency per index, so the cards can be compared side by side.
 const lastSearchMs: Record<string, number> = {};
 let lastIndexes: IndexStatus[] = [];
+let lastExpected = 0;
+let lastDebug: DebugInfo | null = null;
+let pendingHits: Hit[] = []; // results not shown yet ("Show more")
+let shownCount = 0;
+let moreAvailable = false; // Elasticsearch may hold further clips for this query
+let moreExcludeChunk: string | null = null;
+const PAGE = 9;
 
 const EMPTY_DEFAULT = "Link a folder of footage to get started.";
 const EMPTY_DEFAULT_HINT =
@@ -111,10 +129,23 @@ function closePlayer(): void {
 
 function wirePreviewVideos(root: HTMLElement, hitsById: Map<string, Hit>): void {
   root.querySelectorAll<HTMLVideoElement>("video").forEach((video) => {
-    video.addEventListener("mouseenter", () => void video.play());
-    video.addEventListener("mouseleave", () => video.pause());
+    // The resting frame (the thumbnail) is the middle of the chunk, which shows more than its first frame.
+    const rest = (): void => {
+      if (Number.isFinite(video.duration) && video.duration > 0) video.currentTime = video.duration / 2;
+    };
+    video.addEventListener("loadedmetadata", rest);
+    if (video.readyState >= 1) rest();
+    video.addEventListener("mouseenter", () => {
+      video.currentTime = 0; // the preview plays the whole chunk
+      void video.play();
+    });
+    video.addEventListener("mouseleave", () => {
+      video.pause();
+      rest();
+    });
     video.addEventListener("click", () => {
       video.pause();
+      rest();
       const id = video.dataset.chunk;
       const hit = id ? hitsById.get(id) : undefined;
       if (hit) openPlayer(hit);
@@ -132,17 +163,8 @@ function setEmptyMessage(title: string, hint?: string): void {
   if (hintEl && hint) hintEl.textContent = hint;
 }
 
-function render(hits: Hit[], emptyMessage = "No matches. Try different words."): void {
-  hideCompare();
-  if (!hits.length) {
-    setEmptyMessage(emptyMessage, mode === "recent" ? EMPTY_DEFAULT_HINT : undefined);
-    return;
-  }
-  empty.style.display = "none";
-  gridHeader.hidden = mode !== "recent";
-  grid.innerHTML = hits
-    .map(
-      (h, i) => `
+function cardHtml(h: Hit, i: number): string {
+  return `
     <div class="clip">
       <div class="rank ${i === 0 && mode === "search" ? "top" : ""}">${mode === "search" ? `#${i + 1}` : uploadedBadge(h.uploaded_at)}</div>
       <video src="/api/clip/${encodeURIComponent(h.chunk_id)}" data-chunk="${h.chunk_id}" muted loop playsinline preload="metadata" title="Click to enlarge"></video>
@@ -162,29 +184,80 @@ function render(hits: Hit[], emptyMessage = "No matches. Try different words."):
       <div class="scenes" hidden></div>`
           : ""
       }
-    </div>`
-    )
-    .join("");
+    </div>`;
+}
 
-  wirePreviewVideos(grid, new Map(hits.map((h) => [h.chunk_id, h])));
-
-  grid.querySelectorAll<HTMLButtonElement>("[data-expand-clip]").forEach((btn) => {
+// Attach the behaviour of the cards under ``root`` (a fragment or the grid itself).
+function wireCards(root: HTMLElement, hits: Hit[]): void {
+  wirePreviewVideos(root, new Map(hits.map((h) => [h.chunk_id, h])));
+  root.querySelectorAll<HTMLButtonElement>("[data-expand-clip]").forEach((btn) => {
     btn.addEventListener("click", () => void toggleScenes(btn));
   });
-
-  grid.querySelectorAll<HTMLButtonElement>("[data-similar]").forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>("[data-similar]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.similar;
       if (id) void similar(id);
     });
   });
-
-  grid.querySelectorAll<HTMLButtonElement>("[data-reveal]").forEach((btn) => {
+  root.querySelectorAll<HTMLButtonElement>("[data-reveal]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.reveal;
       if (id) void reveal(id, btn);
     });
   });
+}
+
+function updateShowMore(): void {
+  const left = pendingHits.length - shownCount;
+  showMore.hidden = left <= 0 && !moreAvailable;
+  showMore.disabled = false;
+  showMore.textContent = left > 0 ? `Next results · ${left} ready` : "Next results";
+}
+
+function appendCards(page: Hit[]): void {
+  const frag = document.createElement("div");
+  frag.innerHTML = page.map((h, i) => cardHtml(h, shownCount + i)).join("");
+  wireCards(frag, page);
+  grid.append(...frag.children);
+  shownCount += page.length;
+}
+
+showMore.addEventListener("click", async () => {
+  if (pendingHits.length - shownCount <= 0 && moreAvailable && lastQid) {
+    // Everything fetched is on screen: ask Elasticsearch for the clips after those.
+    showMore.disabled = true;
+    showMore.textContent = "Searching…";
+    try {
+      const data = await searchMore(lastQid, [...new Set(pendingHits.map((h) => h.clip_id))], moreExcludeChunk);
+      setDebug(data.debug);
+      pendingHits = [...pendingHits, ...data.hits];
+      moreAvailable = !!data.has_more && data.hits.length > 0;
+    } catch (e) {
+      showMore.disabled = false;
+      showMore.textContent = "Next results";
+      alert(`Could not load more: ${(e as Error).message}`);
+      return;
+    }
+  }
+  appendCards(pendingHits.slice(shownCount, shownCount + PAGE));
+  updateShowMore();
+});
+
+function render(hits: Hit[], emptyMessage = "No matches. Try different words.", more = false): void {
+  hideCompare();
+  pendingHits = hits;
+  moreAvailable = more;
+  shownCount = Math.min(PAGE, hits.length);
+  if (!hits.length) {
+    setEmptyMessage(emptyMessage, mode === "recent" ? EMPTY_DEFAULT_HINT : undefined);
+    updateShowMore();
+    return;
+  }
+  empty.style.display = "none";
+  gridHeader.hidden = mode !== "recent";
+  grid.innerHTML = hits.slice(0, shownCount).map(cardHtml).join("");
+  wireCards(grid, hits.slice(0, shownCount));
+  updateShowMore();
 }
 
 async function loadRecent(): Promise<void> {
@@ -218,7 +291,11 @@ function indexCard(id: string): HTMLButtonElement {
       <div class="index-head"><strong></strong><span class="index-state"></span></div>
       <div class="index-desc"></div>
       <div class="progress-track"><div class="progress-fill"></div></div>
-      <div class="index-meta"></div>
+      <dl class="index-meta">
+        <dt>chunks</dt><dd class="m-chunks"></dd>
+        <dt>build time</dt><dd class="m-build"></dd>
+        <dt>size</dt><dd class="m-size"></dd>
+      </dl>
       <div class="index-lat"></div>`;
     card.addEventListener("click", () => selectIndex(id));
     indexesEl.appendChild(card);
@@ -227,26 +304,30 @@ function indexCard(id: string): HTMLButtonElement {
 }
 
 // Cards are created once and updated in place so the bars animate smoothly.
-function renderIndexes(indexes: IndexStatus[]): void {
+function renderIndexes(indexes: IndexStatus[], expected = lastExpected): void {
   lastIndexes = indexes;
+  lastExpected = expected;
   const selected = getSelectedIndex();
   for (const ix of indexes) {
     const card = indexCard(ix.id);
-    const total = ix.chunks_total;
+    // Against the whole library, not just what is recorded so far: the bar must not read 100% at half way.
+    const total = Math.max(ix.chunks_total, expected);
+    const estimated = total > ix.chunks_total;
     const pct = total > 0 ? Math.min((ix.chunks_done / total) * 100, 100) : 0;
     const busy = ix.state === "indexing";
     const done = ix.state === "ready" && ix.chunks_done >= total;
     card.classList.toggle("selected", ix.id === selected);
     card.classList.toggle("done", done);
     card.setAttribute("aria-checked", String(ix.id === selected));
-    card.querySelector("strong")!.textContent = ix.label;
+    card.querySelector("strong")!.textContent = `${ix.label} (${ix.storage})`;
     const state = card.querySelector<HTMLElement>(".index-state")!;
     state.textContent = busy ? `indexing ${ix.current ?? ""}` : ix.state;
     state.classList.toggle("busy", busy);
     card.querySelector(".index-desc")!.textContent = ix.description;
     card.querySelector<HTMLElement>(".progress-fill")!.style.width = `${pct.toFixed(1)}%`;
-    card.querySelector(".index-meta")!.textContent =
-      `${ix.chunks_done}/${total} chunks · build ${ix.build_s.toFixed(1)}s · ${formatBytes(ix.size_bytes)}`;
+    card.querySelector(".m-chunks")!.textContent = `${ix.chunks_done} / ${estimated ? "≈" : ""}${total}`;
+    card.querySelector(".m-build")!.textContent = `${ix.build_s.toFixed(1)}s`;
+    card.querySelector(".m-size")!.textContent = formatBytes(ix.size_bytes);
     const ms = lastSearchMs[ix.id];
     card.querySelector(".index-lat")!.textContent =
       ms === undefined ? "" : `last search ${ms.toFixed(1)}ms`;
@@ -491,9 +572,20 @@ async function refreshStats(): Promise<void> {
   }
 }
 
-function showView(view: "search" | "stats"): void {
+type View = "search" | "stats" | "debug";
+let currentView: View = "search";
+
+function setDebug(info: DebugInfo | undefined): void {
+  lastDebug = info ?? null;
+  if (currentView === "debug") renderDebug(debugView, lastDebug);
+}
+
+function showView(view: View): void {
+  currentView = view;
   searchView.hidden = view !== "search";
   statsView.hidden = view !== "stats";
+  debugView.hidden = view !== "debug";
+  if (view === "debug") renderDebug(debugView, lastDebug);
   document.querySelectorAll<HTMLButtonElement>(".navbtn").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view);
   });
@@ -505,7 +597,7 @@ function showView(view: "search" | "stats"): void {
 }
 
 document.querySelectorAll<HTMLButtonElement>(".navbtn").forEach((b) => {
-  b.addEventListener("click", () => showView(b.dataset.view as "search" | "stats"));
+  b.addEventListener("click", () => showView(b.dataset.view as View));
 });
 
 function recordLatency(searchMs: number): void {
@@ -518,7 +610,7 @@ async function poll(): Promise<void> {
     const s = await fetchStatus();
     libPath.textContent = shortenPath(s.watch_dir);
     libPath.title = s.watch_dir;
-    $("s-clips").textContent = String(s.clips);
+    $("s-clips").textContent = s.library_total > s.clips ? `${s.clips} / ${s.library_total}` : String(s.clips);
     $("s-chunks").textContent = String(s.chunks);
     $("s-state").innerHTML =
       s.state === "processing"
@@ -526,7 +618,7 @@ async function poll(): Promise<void> {
         : s.state === "switching"
           ? `<span class="busy">switching library…</span>`
           : `<span>● ${s.state}</span>`;
-    renderIndexes(s.indexes);
+    renderIndexes(s.indexes, s.chunks_expected);
     eventsEl.innerHTML = (s.events || [])
       .map((e) => `<div>${e.t} · ${e.msg}</div>`)
       .join("");
@@ -567,25 +659,48 @@ async function changeFolder(): Promise<void> {
 }
 
 async function goHome(push = true): Promise<void> {
+  cancelLive();
   clearImage();
   qInput.value = "";
   if (push) pushUrl(location.pathname);
   await loadRecent();
 }
 
-async function runTextSearch(query: string, push = true): Promise<void> {
-  goBtn.disabled = true;
-  goBtn.textContent = "…";
+// Search as you type: a search starts once the field has not changed for LIVE_DELAY ms.
+const LIVE_DELAY = 300;
+const LIVE_MIN_CHARS = 2;
+let liveTimer = 0;
+let lastQuery = "";
+let searchSeq = 0; // only the latest search may draw: an older answer arriving late is dropped
+
+function cancelLive(): void {
+  window.clearTimeout(liveTimer);
+  searchSeq++;
+  lastQuery = ""; // typing the same words again after another kind of search must search again
+}
+
+async function runTextSearch(query: string, push = true, live = false): Promise<void> {
+  const seq = ++searchSeq;
+  lastQuery = query;
+  if (!live) {
+    goBtn.disabled = true;
+    goBtn.textContent = "…";
+  }
   try {
     const data = await searchText(query);
+    if (seq !== searchSeq) return;
+    moreExcludeChunk = null;
+    setDebug(data.debug);
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">embed ${data.embed_ms.toFixed(0)}ms · search ${data.search_ms.toFixed(1)}ms</span>`;
     recordLatency(data.search_ms);
-    render(data.hits);
-    if (push) pushUrl(`${location.pathname}?q=${encodeURIComponent(query)}`);
+    render(data.hits, undefined, !!data.has_more);
+    const url = `${location.pathname}?q=${encodeURIComponent(query)}`;
+    if (live) history.replaceState(null, "", url); // keystrokes must not fill the back button
+    else if (push) pushUrl(url);
   } catch (e) {
-    setEmptyMessage(`Search failed: ${(e as Error).message}`);
+    if (seq === searchSeq) setEmptyMessage(`Search failed: ${(e as Error).message}`);
   } finally {
     goBtn.disabled = false;
     goBtn.textContent = "Find";
@@ -607,15 +722,18 @@ async function find(): Promise<void> {
 
 async function findByImage(): Promise<void> {
   if (!imageB64) return;
+  cancelLive();
   goBtn.disabled = true;
   goBtn.textContent = "…";
   try {
     const data = await searchImage(imageB64);
+    moreExcludeChunk = null;
+    setDebug(data.debug);
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">image query · embed ${data.embed_ms.toFixed(0)}ms · search ${data.search_ms.toFixed(1)}ms</span>`;
     recordLatency(data.search_ms);
-    render(data.hits);
+    render(data.hits, undefined, !!data.has_more);
     // Image queries can't be encoded in the URL; just clear stale params.
     history.replaceState(null, "", location.pathname);
   } catch (e) {
@@ -629,7 +747,10 @@ async function findByImage(): Promise<void> {
 function clearImage(): void {
   imageB64 = null;
   imageFileInput.value = "";
-  queryChip.classList.remove("visible");
+  queryChip.classList.remove("visible", "by-video");
+  qVideo.pause();
+  qVideo.removeAttribute("src");
+  qVideo.load();
 }
 
 function loadImageFile(file: File): void {
@@ -642,6 +763,7 @@ function loadImageFile(file: File): void {
     const dataUrl = String(reader.result);
     imageB64 = dataUrl.split(",")[1] ?? null;
     qImg.src = dataUrl;
+    qLabel.textContent = "searching by image";
     queryChip.classList.add("visible");
     qInput.value = "";
     void findByImage();
@@ -649,19 +771,31 @@ function loadImageFile(file: File): void {
   reader.readAsDataURL(file);
 }
 
+// The chunk a "More like this" search started from is shown where a reference image would be.
+function showQueryChunk(chunkId: string): void {
+  qLabel.textContent = "more like this scene";
+  qVideo.src = `/api/clip/${encodeURIComponent(chunkId)}`;
+  queryChip.classList.add("visible", "by-video");
+}
+
 async function similar(chunkId: string, push = true): Promise<void> {
+  cancelLive();
   clearImage();
   qInput.value = "";
+  showQueryChunk(chunkId);
   try {
     const data = await searchSimilar(chunkId);
+    moreExcludeChunk = chunkId; // the starting scene is never one of its own results
+    setDebug(data.debug);
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">similar via stored vector · search ${data.search_ms.toFixed(1)}ms · no embedding call</span>`;
     recordLatency(data.search_ms);
-    render(data.hits);
+    render(data.hits, undefined, !!data.has_more);
     if (push) pushUrl(`${location.pathname}?similar=${encodeURIComponent(chunkId)}`);
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (e) {
+    clearImage();
     alert(`Similar search failed: ${(e as Error).message}`);
   }
 }
@@ -722,8 +856,23 @@ async function toggleScenes(btn: HTMLButtonElement): Promise<void> {
   btn.textContent = btn.textContent!.replace("▾", "▴");
 }
 
+// Files downloaded from YouTube are named after the video id (11 characters).
+const YOUTUBE_NAME = /^[A-Za-z0-9_-]{11}$/;
+
 async function reveal(chunkId: string, btn: HTMLButtonElement): Promise<void> {
+  // A tab opened later, after the lookup, would be blocked as a popup: open it now, fill it in afterwards.
+  const clip = chunkId.replace(/__\d+__\d+$/, "");
+  const tab = YOUTUBE_NAME.test(clip) ? window.open("about:blank", "_blank") : null;
   try {
+    const url = tab ? await fetchSourceLink(chunkId) : null;
+    if (tab && url) {
+      tab.opener = null;
+      tab.location.href = url;
+      btn.textContent = "Opened on YouTube ✓";
+      btn.classList.add("done");
+      return;
+    }
+    tab?.close(); // not on YouTube (anymore): show the file in its folder instead
     const ok = await revealClip(chunkId);
     if (ok) {
       btn.textContent = "Revealed ✓";
@@ -732,6 +881,7 @@ async function reveal(chunkId: string, btn: HTMLButtonElement): Promise<void> {
       btn.textContent = "not found";
     }
   } catch {
+    tab?.close();
     btn.textContent = "error";
   }
 }
@@ -762,6 +912,29 @@ imageFileInput.addEventListener("change", () => {
   if (file) loadImageFile(file);
 });
 
+let pipelineTimer = 0;
+
+async function refreshPipeline(): Promise<void> {
+  try {
+    renderPipeline(pipelineEl, await fetchProgress());
+  } catch {
+    pipelineEl.textContent = "backend offline";
+  }
+}
+
+// Polled every second, only while the panel is open.
+pipelineToggle.addEventListener("click", () => {
+  const open = pipelineEl.hidden;
+  pipelineEl.hidden = !open;
+  pipelineToggle.classList.toggle("open", open);
+  pipelineToggle.textContent = open ? "pipeline ▴" : "pipeline ▾";
+  window.clearInterval(pipelineTimer);
+  if (open) {
+    void refreshPipeline();
+    pipelineTimer = window.setInterval(() => void refreshPipeline(), 1000);
+  }
+});
+
 logToggle.addEventListener("click", () => {
   logOpen = !logOpen;
   eventsEl.hidden = !logOpen;
@@ -777,12 +950,31 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !playerModal.hidden) closePlayer();
 });
 
-$("clear-image").addEventListener("click", clearImage);
+// Clearing the query (image or chunk) goes back to "match all": the latest additions.
+$("clear-image").addEventListener("click", () => void goHome());
+wirePreviewVideos(queryChip, new Map()); // the query chunk previews on hover like any other
 $("logo").addEventListener("click", () => void goHome());
 changeFolderBtn.addEventListener("click", () => void changeFolder());
 goBtn.addEventListener("click", () => void find());
 qInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") void find();
+  if (e.key === "Enter") {
+    cancelLive();
+    void find();
+  }
+});
+qInput.addEventListener("input", () => {
+  window.clearTimeout(liveTimer);
+  const query = qInput.value.trim();
+  if (query === lastQuery) return; // the value did not really change (spaces, undo): nothing to do
+  if (query && query.length < LIVE_MIN_CHARS) return; // wait for something worth embedding
+  liveTimer = window.setTimeout(() => {
+    if (!query) {
+      void goHome(); // an emptied field is "match all" again
+      return;
+    }
+    clearImage(); // typing takes over from a reference image
+    void runTextSearch(query, true, true);
+  }, LIVE_DELAY);
 });
 window.addEventListener("popstate", () => void dispatchFromLocation());
 
