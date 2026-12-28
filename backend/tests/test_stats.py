@@ -19,11 +19,19 @@ def test_quantized_indexes_need_less_ram_than_float():
     assert theoretical("bbq_hnsw", n)["disk"] > theoretical("hnsw", n)["disk"]  # raw vectors kept
 
 
+def test_int8_sits_between_float_and_binary_quantization():
+    n = 1_000_000
+    int8, flat, bbq = (theoretical(t, n) for t in ("int8_hnsw", "hnsw", "bbq_hnsw"))
+    assert bbq["ram"] < int8["ram"] < flat["ram"]
+    assert int8["disk"] > flat["disk"]  # raw vectors kept next to the int8 copy
+
+
 def test_measured_ram_picks_the_files_kept_in_cache():
     off_heap = {"total_vec_size_bytes": 100, "total_veb_size_bytes": 5, "total_vex_size_bytes": 7}
     assert measured_ram_bytes("hnsw", off_heap) == 107
     assert measured_ram_bytes("bbq_hnsw", off_heap) == 12
     assert measured_ram_bytes("flat", None) is None
+    assert measured_ram_bytes("int8_hnsw", {"total_veq_size_bytes": 30, "total_vex_size_bytes": 7}) == 37
 
 
 def test_projection_scales_linearly():

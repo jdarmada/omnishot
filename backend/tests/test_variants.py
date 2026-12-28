@@ -46,7 +46,7 @@ class FakeES:
 
 
 def test_variants_cover_the_four_index_types():
-    assert [v.index_options["type"] for v in VARIANTS] == ["flat", "hnsw", "bbq_hnsw", "bbq_disk"]
+    assert [v.index_options["type"] for v in VARIANTS] == ["flat", "int8_hnsw", "bbq_hnsw", "bbq_disk"]
     assert index_name("broll", "diskbbq") == "broll-diskbbq"
     with pytest.raises(KeyError):
         get_variant("nope")

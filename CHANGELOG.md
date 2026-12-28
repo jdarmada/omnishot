@@ -36,6 +36,11 @@ All notable changes to this project are documented here. The format follows
   seconds (default 5) without news, or after `FLUSH_MAX_AGE` seconds (default 30).
   Chunks are searchable before their video is finished; the manifest is committed once per
   flush, with a clip flagged `incomplete` until it is done
+- **HNSW index in int8**: the `hnsw` index now uses `int8_hnsw` (scalar quantization: a
+  quarter of the float32 RAM, raw vectors kept on disk for rescoring), and each index is
+  described by its storage (`float32`, `int8`, `bit`) and its search strategy. Recreate
+  `broll-hnsw` to pick up the new mapping; the local embedding cache re-fills it without
+  calling Jina
 - **One folder per clip, one file per embedding**: `chunks/<clip>/` holds the
   chunk videos, the scene cache and one JSON vector per chunk, each written
   atomically as soon as Jina answers, so a stopped run resumes where it was.

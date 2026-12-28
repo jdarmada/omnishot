@@ -1,5 +1,5 @@
 """
-Disk / off-heap RAM / indexing-time projections for the four vector index types.
+Disk / off-heap RAM / indexing-time projections for the vector index types.
 
 Two bases are offered:
 - ``theory``: formulas from the Elasticsearch "Tune approximate kNN search" guide;
@@ -20,6 +20,7 @@ PROJECTION_SIZES = (1_000_000, 10_000_000, 100_000_000)
 RAM_FILES: dict[str, tuple[str, ...]] = {
     "flat": ("vec",),
     "hnsw": ("vec", "vex"),
+    "int8_hnsw": ("veq", "vex"),
     "bbq_hnsw": ("veb", "vex"),
     "bbq_disk": ("cenivf", "clivf"),
 }
@@ -46,6 +47,9 @@ def theoretical(
         return {"disk": raw, "ram": raw}
     if index_type == "hnsw":
         return {"disk": raw + graph, "ram": raw + graph}
+    if index_type == "int8_hnsw":
+        quantized = n * (dims + 4)  # one byte per dimension + a corrective term
+        return {"disk": raw + quantized + graph, "ram": quantized + graph}
     quantized = n * (math.ceil(dims / 64) * 8 + 14)  # 1-bit BBQ + corrective terms
     if index_type == "bbq_hnsw":
         return {"disk": raw + quantized + graph, "ram": quantized + graph}

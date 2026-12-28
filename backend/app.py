@@ -1135,6 +1135,7 @@ async def api_status():
             {
                 "id": v.id,
                 "label": v.label,
+                "storage": v.storage,
                 "description": v.description,
                 "index": index_name(INDEX, v.id),
                 **variant_status[v.id],
@@ -1424,7 +1425,7 @@ async def stats():
         # Tiny segments are searched without a graph, so .vex is empty on small
         # corpora: add the estimated HNSW graph (m=16) rather than under-report.
         graph_estimated = bool(
-            itype in ("hnsw", "bbq_hnsw") and ram is not None and live["docs"]
+            itype in ("hnsw", "int8_hnsw", "bbq_hnsw") and ram is not None and live["docs"]
             and not live["off_heap"].get("total_vex_size_bytes", 0)
         )
         if graph_estimated:

@@ -23,6 +23,7 @@ class IndexVariant:
 
     id: str
     label: str
+    storage: str  # how each vector is stored
     description: str
     index_options: dict
 
@@ -31,25 +32,29 @@ VARIANTS: tuple[IndexVariant, ...] = (
     IndexVariant(
         "flat",
         "Brute force",
-        "float32 · exact scan of every vector",
+        "float32",
+        "Exact search: float32",
         {"type": "flat"},
     ),
     IndexVariant(
         "hnsw",
         "HNSW",
-        "float32 · approximate graph search",
-        {"type": "hnsw"},
+        "int8",
+        "HNSW search: int8",
+        {"type": "int8_hnsw"},
     ),
     IndexVariant(
         "bbq",
         "BBQ",
-        "binary quantization · HNSW graph",
+        "bit",
+        "HNSW search: binary",
         {"type": "bbq_hnsw"},
     ),
     IndexVariant(
         "diskbbq",
         "DiskBBQ",
-        "binary quantization · clusters read from disk",
+        "bit",
+        "IVF search: binary",
         {"type": "bbq_disk"},
     ),
 )
