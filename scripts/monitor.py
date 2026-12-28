@@ -77,6 +77,58 @@ def current_scene(scenes: list[str]) -> int | None:
 
 MAX_LIBRARY_STEPS = 80
 
+# Thread state → (glyph, style): the glyph carries the meaning when colours are off.
+STATE_STYLE = {
+    "busy": ("▶", "green"),
+    "wait": ("⏸", "yellow"),
+    "idle": ("💤", "grey50"),
+    "error": ("❌", "bold red"),
+}
+
+
+def fmt_elapsed(seconds: float) -> str:
+    return f"{seconds:.1f}s" if seconds < 10 else fmt_seconds(seconds)
+
+
+def pool_lines(pool: dict, width: int, peak: int = 0) -> list[Text]:
+    """A pool header (threads busy, queue, rate) followed by one line per thread."""
+    busy, size, queue = pool["busy"], pool["size"], pool["queue"]
+    threads = pool["threads"]
+    head = Text(f"{pool['label']:<9}", style="bold")
+    head.append("▕", style="grey50")
+    head.append("█" * busy, style="green")
+    head.append("░" * (size - busy), style="grey50")
+    head.append("▏", style="grey50")
+    head.append(f" {busy}/{size}   queue ", style="")
+    head.append_text(bar(queue, max(peak, queue, 1), 10 if width >= 80 else 5, "cyan"))
+    head.append(f" {queue} {pool['unit']}")
+    rate = pool["rate_per_min"]
+    if width >= 70:  # the rate is the first thing to go on a narrow terminal
+        head.append(
+            f" · {rate / 60:.1f} chunks/s" if pool["unit"] == "chunks" else f" · {rate:.1f} {pool['unit']}/min",
+            style="dim",
+        )
+    if any(t["state"] in ("wait", "error") for t in threads):
+        head.append(" ⚠️", style="yellow")
+    lines = [head]
+    name_w = max((len(t["name"]) for t in threads), default=0)
+    for t in threads:
+        glyph, style = STATE_STYLE.get(t["state"], STATE_STYLE["idle"])
+        line = Text(f"  {t['name']:<{name_w}} ")
+        line.append(glyph + " ", style=style)
+        if t["state"] == "idle":
+            detail = f"last: {t['last']}  {fmt_seconds(t['last_ago'])} ago" if t["last"] else "idle"
+            right = ""
+        else:
+            detail, right = t["task"], fmt_elapsed(t["elapsed"])
+        room = max(10, width - len(line.plain) - len(right) - 3)
+        detail_text = Text(detail, style="dim" if t["state"] == "idle" else style if t["state"] != "busy" else "")
+        detail_text.truncate(room, overflow="ellipsis", pad=True)
+        line.append_text(detail_text)
+        line.append(f" {right}", style="dim")
+        lines.append(line)
+    return lines
+
 
 def library_line(library: dict | None, width: int) -> Text | None:
     """``Library ███░░░ 12/86 14%``: one step per video, at most ``MAX_LIBRARY_STEPS`` wide."""
@@ -92,16 +144,25 @@ def library_line(library: dict | None, width: int) -> Text | None:
     return line
 
 
-def render_panel(snap: dict | None, width: int = 80) -> Group:
-    """Build the live panel from a ``/api/progress`` snapshot (None = backend offline)."""
-    group = _clip_panel(snap)
+def render_panel(snap: dict | None, width: int = 80, peaks: dict | None = None) -> Group:
+    """Build the live panel from a ``/api/progress`` snapshot (None = backend offline).
+
+    ``peaks`` maps a pool id to the longest queue seen since it was last empty, which
+    gives the queue bars their scale.
+    """
+    pools = (snap or {}).get("pools") or []
+    group = _clip_panel(snap, show_next=not pools)
+    parts: list = []
     library = library_line(snap.get("library") if snap else None, width)
-    if library is None:
-        return group
-    return Group(library, Text(""), *group.renderables)
+    if library is not None:
+        parts += [library, Text("")]
+    for pool in pools:
+        parts += pool_lines(pool, width, (peaks or {}).get(pool["id"], 0))
+        parts.append(Text(""))
+    return Group(*parts, *group.renderables) if parts else group
 
 
-def _clip_panel(snap: dict | None) -> Group:
+def _clip_panel(snap: dict | None, show_next: bool = True) -> Group:
     if snap is None:
         return Group(Text("⚠️  backend offline", style="yellow"))
     clip, phase = snap.get("clip"), snap.get("phase")
@@ -110,8 +171,14 @@ def _clip_panel(snap: dict | None) -> Group:
     head = Text(f"{clip}", style="bold")
     if snap.get("video_len"):
         head.append(f" [{snap['video_len']}]", style="dim")
+    waiting = [
+        Text(f"Next   {'✂️  chunking' if n['phase'] == 'chunking' else '⏳ embedding'} {n['clip']}", style="dim")
+        for n in (snap.get("next", []) if show_next else [])
+    ]
     if phase == "chunking":
-        return Group(head, Text(f"✂️  detecting scenes and extracting chunks… {fmt_seconds(snap['elapsed'])}"))
+        return Group(
+            head, Text(f"✂️  detecting scenes and extracting chunks… {fmt_seconds(snap['elapsed'])}"), *waiting
+        )
 
     scenes, total, done = snap["scenes"], snap["total"], snap["done"]
     pct = f"{100 * done / total:.0f}%" if total else "0%"
@@ -130,7 +197,7 @@ def _clip_panel(snap: dict | None) -> Group:
     failed = sum(row.count("x") for row in scenes)
     if failed:
         lines.append(Text(f"⚠️  {failed} chunk(s) failed, retrying", style="red"))
-    lines += [Text(""), chunk_map(scenes)]
+    lines += waiting + [Text(""), chunk_map(scenes)]
     return Group(*lines)
 
 
@@ -166,6 +233,7 @@ def follow(log: Path, console: Console, url: str, min_level: str = "INFO", inter
             live.start()
         try:
             last_poll = 0.0
+            peaks: dict[str, int] = {}
             level: str | None = "INFO"
             while True:
                 line = fh.readline()
@@ -175,7 +243,11 @@ def follow(log: Path, console: Console, url: str, min_level: str = "INFO", inter
                         console.print(log_line(line, level), soft_wrap=True, markup=False, highlight=False)
                     continue
                 if live and time.time() - last_poll >= interval:
-                    live.update(render_panel(fetch(url), console.width))
+                    snap = fetch(url)
+                    for pool in (snap or {}).get("pools", []):  # queue-bar scale: peak since last empty
+                        q = pool["queue"]
+                        peaks[pool["id"]] = max(peaks.get(pool["id"], 0), q) if q else 0
+                    live.update(render_panel(snap, console.width, peaks))
                     last_poll = time.time()
                 time.sleep(0.1)
         finally:
