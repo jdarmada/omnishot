@@ -4,6 +4,58 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Up to ten windows per scene**: scenes longer than 3 s are sampled with
+  `min(10, ⌊duration / 3⌋)` evenly spread windows (2 for 3–6 s scenes, which are
+  split in halves) instead of at most three; the chunking version is now
+  `scene-windows-v2`, so existing libraries are re-embedded. Detected scenes
+  are cached per source file
+- **One folder per clip, one file per embedding**: `chunks/<clip>/` holds the
+  chunk videos, the scene cache and one JSON vector per chunk, each written
+  atomically as soon as Jina answers, so a stopped run resumes where it was.
+  Chunk ids are now `<clip>__<scene>__<window>` (no version or fingerprint);
+  `.source.json` in the folder invalidates stale chunks and embeddings. This
+  replaces the global `.embed_cache.json`
+- **Resilient embedding**: a chunk rejected by Jina is requeued at the end of
+  the clip's queue; chunks that succeed are indexed immediately, and the clip is
+  retried with a growing pause until the missing chunks are embedded
+- **Concise ingestion logs**: one INFO line per embedded chunk
+  (`[n/total] Embedded chunk x/c of scene s/S in …`); everything else, including
+  the Elasticsearch client and access logs, moved to DEBUG
+- **`start.sh`**: starts Elasticsearch (Docker), backend and frontend and opens
+  the browser; `--clean` deletes the Omnishot indexes (`<BROLL_INDEX>-*`) on the
+  configured cluster, local or Cloud, without touching anything else
+
+- **Four index flavours side by side**: the same chunks are now indexed into
+  `<BROLL_INDEX>-flat` (brute-force float32), `-hnsw` (float32 HNSW), `-bbq`
+  (`bbq_hnsw`) and `-diskbbq` (`bbq_disk`). Chunking and embedding run once
+  and are shared; one worker per index copies the vectors, so each has its own
+  progress bar, build time and on-disk size in the UI
+- **Index picker**: click a card to choose the index used for searches (text,
+  image, similar, scene expansion); the last search latency is kept per index
+  for comparison. Search endpoints accept an `index` parameter
+  (`flat`, `hnsw`, `bbq`, `diskbbq`)
+
+- **Scene pick toggle**: per clip, show either the best-scoring scene or the
+  earliest matching scene ("scene start"); cards stay ranked by best score
+  (`pick=best|start` on the search endpoints)
+- **Compare mode**: one button runs the same query on all four indexes and
+  shows median latency, recall@10 against the exact brute-force scan, and each
+  index's top hits (`POST /api/compare`)
+- **Stats page**: disk, off-heap RAM (from `_stats` dense_vector file sizes),
+  JVM heap and build time per index, projected to 1M / 10M / 100M vectors
+  from this corpus or from the Elastic sizing formulas (`GET /api/stats`)
+
+### Changed
+
+- The manifest now stores chunk metadata, and `/api/recent`, `/api/clip` and
+  `/api/reveal` read it instead of Elasticsearch. Existing libraries migrate
+  automatically from cached embeddings (the old single `broll` index is left
+  untouched); `scripts/ingest.py` fills all four indexes
+
 ## [0.1.2] - 2026-07-23
 
 ### Added

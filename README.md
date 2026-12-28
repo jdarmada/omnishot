@@ -5,7 +5,7 @@
 
 Multimodal Media search: link any folder of footage, search by text or image, jump to the source clip in your file manager.
 
-Python FastAPI backend + TypeScript (Vite) frontend. Embeddings via [jina-embeddings-v5-omni-small](https://huggingface.co/jinaai/jina-embeddings-v5-omni-small); kNN via **Elasticsearch HNSW**.
+Python FastAPI backend + TypeScript (Vite) frontend. Embeddings via [jina-embeddings-v5-omni-small](https://huggingface.co/jinaai/jina-embeddings-v5-omni-small); kNN via **Elasticsearch**, with the same vectors indexed four ways (brute-force float32, HNSW, BBQ, DiskBBQ) so you can compare them.
 
 ## Architecture
 
@@ -98,9 +98,45 @@ cp .env.example .env
 | `PEXELS_API_KEY` | No | Only for `download_pexels.py` |
 | `WATCH_DIR` | No | Initial library folder (default `./clips`) |
 | `CHUNKS_DIR` | No | Scene chunk output (default `./chunks`) |
-| `BROLL_INDEX` | No | ES index name (default `broll`) |
+| `BROLL_INDEX` | No | ES index name prefix (default `broll` → `broll-flat`, `broll-hnsw`, `broll-bbq`, `broll-diskbbq`) |
 
 \* Set either `ES_URL` or `ES_CLOUD_ID`. The linked library path is persisted in `chunks/.library.json` after you change it in the UI.
+
+---
+
+## Comparing index types
+
+Chunking and embedding happen once. Each chunk is then indexed into four
+indices, one `dense_vector` flavour each (1024-d, cosine, one shard):
+
+| Index | `index_options.type` | What it shows |
+|---|---|---|
+| `broll-flat` | `flat` | Exact float32 scan: the accuracy and latency baseline |
+| `broll-hnsw` | `hnsw` | Approximate graph search on float32 |
+| `broll-bbq` | `bbq_hnsw` | Better Binary Quantization: ~32× smaller vectors in RAM |
+| `broll-diskbbq` | `bbq_disk` | BBQ clusters read from disk: minimal RAM footprint |
+
+The UI shows one progress bar per index (chunks indexed, cumulative build
+time, on-disk size). Click a card to search that index; the last search
+latency is displayed per card. **Compare** runs the current query on all four indices (median of 3 runs after
+a warm-up) and reports latency plus recall@10 against the exact brute-force
+scan. The **Stats** page shows disk, off-heap RAM and build time per index and
+projects them to 1M, 10M and 100M vectors. Vectors are memory-mapped, so what
+you size for is off-heap RAM (OS page cache); the JVM heap barely grows with
+the number of vectors.
+
+The **Per clip show** toggle picks which scene represents each clip in the
+results: the best-scoring one, or the earliest matching one in the source.
+
+Note that quantized indices still keep the
+original float32 vectors on disk for rescoring, so the gain is mostly in
+**memory** and latency at scale, not in disk size. `bbq_disk` needs
+Elasticsearch 9.2 or later and an **Enterprise (or trial) license**: the
+bundled `docker-compose.yml` starts Elasticsearch with a 30-day trial. The
+trial is granted when the cluster is created, so an existing `es-data` volume
+keeps its current license; recreate it with `docker compose down -v` (this
+deletes the indexed data, embeddings stay cached in `chunks/`). The compose file
+also relaxes the disk watermarks (93 / 95 / 97 %) for development.
 
 ---
 
@@ -158,8 +194,8 @@ Serverless; index sizing and shard tuning are managed for you.
 
 Edit `.env` and restart the backend — that's it. On startup the app checks
 which of your clips exist in the connected cluster and automatically
-re-indexes any that are missing, reusing cached embeddings from
-`chunks/.embed_cache.json`, so **moving between deployments never re-pays
+re-indexes any that are missing (in each of the four indices), reusing cached embeddings from
+the per-chunk files in `chunks/<clip>/`, so **moving between deployments never re-pays
 the embedding API**. Your old cluster's data is left untouched (delete its
 index manually if you're done with it).
 
@@ -361,31 +397,56 @@ library folder  →  scene chunk (PySceneDetect)  →  640px proxy  →  Jina em
 
 Membership follows the filesystem: files in the linked folder are searchable; files removed from it leave the corpus. Chunk files under `./chunks` are app-owned derivatives.
 
-Each detected shot now produces at most three indexed windows, each no longer
-than three seconds. Windows never overlap. Shots up to nine seconds are fully
-covered; longer shots use the first three seconds, a centered three-second
-window, and the final three seconds. Timestamps refer to these windows in the
+Each detected shot produces up to ten indexed windows, each no longer than
+three seconds. Windows never overlap. A shot of three seconds or less is kept
+whole; a longer one yields `min(10, max(2, ⌊duration / 3⌋))` windows of
+`min(3, duration / n)` seconds spread evenly from its first to its last instant,
+and the gaps between them are skipped. Timestamps refer to these windows in the
 original video, rather than to the entire shot.
 
 - A 3-second shot produces `[0, 3]`.
-- A 6-second shot produces `[0, 3]`, `[3, 6]`.
-- A 7-second shot produces `[0, 3]`, `[3, 4]`, `[4, 7]`.
-- A 9-second shot produces `[0, 3]`, `[3, 6]`, `[6, 9]`.
-- A 12-second shot produces `[0, 3]`, `[4.5, 7.5]`, `[9, 12]`.
+- A 4-second shot produces `[0, 2]`, `[2, 4]`.
+- A 6.5-second shot produces `[0, 3]`, `[3.5, 6.5]` (0.5 s skipped).
+- A 9.6-second shot produces `[0, 3]`, `[3.3, 6.3]`, `[6.6, 9.6]` (2 × 0.3 s skipped).
+- A shot of 30 seconds or more produces ten 3-second windows.
+
+Each clip gets its own folder under `./chunks`:
+
+```
+chunks/pzynLgMWqKI/
+  .source.json                           # size + mtime of the source, chunking version
+  .scenes.json                           # detected scenes (a retry skips detection)
+  pzynLgMWqKI__001__00.mp4               # window 0 of scene 1 (0-based ids)
+  pzynLgMWqKI__001__00.json              # its Jina vector, written the moment Jina answers
+```
+
+Each vector is its own atomically written file, so stopping the backend never
+loses an embedding already paid for, and `ls chunks/<clip>/*.json | wc -l` shows
+how far a clip got. Deleting a clip's folder is enough to re-embed it.
 
 Window files are re-encoded for accurate cuts, including cuts between source
 keyframes. Jina still receives a silent 640px proxy of each window.
 Remainders containing no source frame (possible at fractional frame rates) are
-omitted. Window IDs include the source size and modification-time fingerprint
-so edits invalidate cached embeddings, including after an interrupted import.
+omitted. Window IDs are `<clip>__<scene>__<window>`; the folder's `.source.json`
+(source size and modification time, chunking version) is what invalidates them: if
+the source file or the chunking version changes, the whole folder is dropped and
+rebuilt, including after an interrupted import. Two library files with the same
+name would share a folder, so the second one is refused with a clear error.
 
 **Existing libraries:** restart the backend to apply the new chunking strategy.
 The watcher automatically rebuilds legacy scene documents and their embeddings;
-this can require up to three times as many Jina requests for long shots. New IDs
+this can require several times as many Jina requests for long shots. New IDs
 prevent reuse of embeddings from the previous full-shot strategy. For batch
 imports, rerun the ingest command above with the same chunks directory and index;
 obsolete documents are removed after a clip's replacement windows are indexed
-successfully. Incomplete embeddings leave the previous manifest entry intact.
+successfully.
+
+**Failed embeddings:** a window rejected by Jina goes back to the end of the
+clip's queue (3 attempts per pass). Windows that still fail stay pending, but
+every embedded window is indexed right away; the clip is retried later with a
+growing pause (10 s, 30 s, 2 min, 5 min) and only the missing windows are sent
+to Jina. In batch imports (`scripts/ingest.py`), incomplete embeddings leave the
+previous manifest entry intact.
 Candidate document IDs are recorded as pending before indexing, so retries and
 library removals can also clean up partially committed requests.
 
