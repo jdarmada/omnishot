@@ -123,7 +123,11 @@ a warm-up) and reports latency plus recall@10 against the exact brute-force
 scan. The **Stats** page shows disk, off-heap RAM and build time per index and
 projects them to 1M, 10M and 100M vectors. Vectors are memory-mapped, so what
 you size for is off-heap RAM (OS page cache); the JVM heap barely grows with
-the number of vectors.
+the number of vectors. A search looks at the 200 nearest chunks and shows one card per clip, nine at a time;
+**Next results** reveals the next nine and, once those are used up, asks Elasticsearch for the clips
+after them (same query vector, with a `must_not` filter on the clips already fetched: `search_after`
+does not apply to a kNN search, and a page of chunks would repeat clips). Typing searches as you go (300 ms after the last keystroke). The **Debug** tab shows the last search's
+Elasticsearch request and response as formatted JSON (query vector abbreviated).
 
 The **Per clip show** toggle picks which scene represents each clip in the
 results: the best-scoring one, or the earliest matching one in the source.
@@ -247,7 +251,7 @@ curl -X POST http://localhost:8001/api/library \
 - **Text search** — describe the shot visually
 - **Image search** — click **Image** to upload a reference, or drag one onto the search bar
 - **≈ More** — find visually similar clips (reuses the stored vector, no Jina call)
-- **Reveal** — open the source file in Finder / Explorer / file manager (the original in your library)
+- **Reveal** — open the source file in Finder / Explorer / file manager (the original in your library). For a video named after a YouTube id that still exists on YouTube (checked with its public oEmbed endpoint; only the id is sent), it opens the video in a new tab at the chunk's start time instead
 
 ### Production-style (single port)
 

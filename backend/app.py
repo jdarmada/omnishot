@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -167,6 +169,29 @@ _QVEC_CACHE_MAX = 64
 _qvec_cache: OrderedDict[str, list[float]] = OrderedDict()
 
 
+_TEXT_VEC_MAX = 256
+_text_vec_cache: OrderedDict[str, list[float]] = OrderedDict()  # query text → its vector (search as you type)
+_text_vec_lock = threading.Lock()
+
+
+def _embed_query_text(text: str) -> tuple[list[float], bool]:
+    """Vector of a text query, and whether it came from the cache (no Jina call).
+
+    Typing, correcting and retyping repeats the same texts; the model and its settings are fixed
+    for the process, so the text alone identifies the vector.
+    """
+    with _text_vec_lock:
+        if text in _text_vec_cache:
+            _text_vec_cache.move_to_end(text)
+            return _text_vec_cache[text], True
+    [vec] = jina.embed([text], task="retrieval.query", config=_cfg)
+    with _text_vec_lock:
+        _text_vec_cache[text] = vec
+        while len(_text_vec_cache) > _TEXT_VEC_MAX:
+            _text_vec_cache.popitem(last=False)
+    return vec, False
+
+
 def _remember_qvec(vec: list[float]) -> str:
     qid = uuid.uuid4().hex[:12]
     _qvec_cache[qid] = vec
@@ -257,6 +282,11 @@ CHUNK_ATTEMPTS = 3
 CHUNK_RETRY_DELAY = 2.0
 # Pause before a clip with pending chunks is picked up again (seconds, per failed pass).
 CLIP_RETRY_BACKOFF = (10, 30, 120, 300)
+# A search looks at the SEARCH_DEPTH nearest chunks, then shows up to MAX_CARDS clips among them
+# (the page reveals them nine at a time): a few long clips can no longer fill the whole list.
+SEARCH_DEPTH = 200
+SEARCH_CANDIDATES = 400
+MAX_CARDS = 30
 BULK_SIZE = int(os.environ.get("BULK_SIZE", "100"))  # documents per Elasticsearch bulk request
 EMBED_WORKERS = int(os.environ.get("EMBED_WORKERS", "3"))  # most parallel Jina requests (lowered on 429)
 CHUNK_WORKERS = int(os.environ.get("CHUNK_WORKERS", "0")) or None  # chunker threads; default from the CPU count
@@ -1055,14 +1085,14 @@ def buffered_pending() -> bool:
 
 class SearchRequest(BaseModel):
     query: str
-    k: int = 9
+    k: int = MAX_CARDS
     index: str = DEFAULT_VARIANT
     pick: Literal["best", "start"] = "best"
 
 
 class ImageSearchRequest(BaseModel):
     image_b64: str
-    k: int = 9
+    k: int = MAX_CARDS
     index: str = DEFAULT_VARIANT
     pick: Literal["best", "start"] = "best"
 
@@ -1123,6 +1153,19 @@ async def api_progress():
     }
 
 
+def _expected_chunks(snap: dict, library_total: int) -> int:
+    """Chunks the whole library should end up with: the known ones plus an estimate for unseen clips.
+
+    The estimate is the average chunk count of the fully embedded clips, per clip not yet in the manifest.
+    """
+    known = sum(len(e["chunk_ids"]) for e in snap.values())
+    complete = [e for e in snap.values() if not e.get("incomplete")]
+    unseen = max(0, library_total - len(snap))
+    if not complete or not unseen:
+        return known
+    return known + round(unseen * sum(len(e["chunk_ids"]) for e in complete) / len(complete))
+
+
 @app.get("/api/status")
 async def api_status():
     with _lib_lock:
@@ -1131,6 +1174,7 @@ async def api_status():
         **status,
         "watch_dir": watch,
         "events": list(reversed(events)),
+        "chunks_expected": _expected_chunks(_snapshot, status["library_total"]),
         "indexes": [
             {
                 "id": v.id,
@@ -1248,7 +1292,23 @@ def _chunk_payload(h: dict) -> dict:
 Pick = Literal["best", "start"]
 
 
-def _hits_payload(hits, exclude_id: str | None = None, k: int = 9, pick: str = "best"):
+def _search_debug(idx: str, trace: dict, hits: list, cards: list, search_ms: float, query: dict) -> dict:
+    """What the Debug tab shows about one search (the vector is abbreviated, the hits are cut)."""
+    return {
+        "index": idx,
+        "query": query,
+        "search_ms": round(search_ms, 1),
+        "chunks_found": len(hits),
+        "clips_shown": len(cards),
+        "elasticsearch": {"request": trace.get("request"), "response": trace.get("response")},
+    }
+
+
+def _embedding_info(embed_ms: float) -> dict:
+    return {"model": _cfg.model, "task": "retrieval.query", "dimensions": _cfg.dimensions, "ms": round(embed_ms, 1)}
+
+
+def _hits_payload(hits, exclude_id: str | None = None, k: int = MAX_CARDS, pick: str = "best"):
     """One card per clip, ranked by each clip's best score.
 
     ``pick`` chooses which scene represents the clip: its best-scoring one
@@ -1276,15 +1336,20 @@ async def similar(chunk_id: str, index: str = DEFAULT_VARIANT, pick: Pick = "bes
             doc = es.get(index=idx, id=chunk_id, source_includes=["embedding"])
             vec = doc["_source"]["embedding"]
         t0 = time.perf_counter()
-        hits = knn_search(es, idx, vec, k=50, num_candidates=100)
+        trace: dict = {}
+        hits = knn_search(es, idx, vec, k=SEARCH_DEPTH, num_candidates=SEARCH_CANDIDATES, trace=trace)
         search_ms = (time.perf_counter() - t0) * 1000
     except Exception as e:
         raise HTTPException(500, f"Similar search failed: {e}") from e
+    cards = _hits_payload(hits, exclude_id=chunk_id, pick=pick)
+    query = {"type": "chunk", "chunk_id": chunk_id, "vector": "stored with the chunk: no embedding call"}
     return {
-        "hits": _hits_payload(hits, exclude_id=chunk_id, pick=pick),
+        "hits": cards,
         "embed_ms": 0.0,
         "search_ms": search_ms,
         "qid": _remember_qvec(vec),
+        "has_more": len(hits) >= SEARCH_DEPTH,
+        "debug": _search_debug(idx, trace, hits, cards, search_ms, query),
     }
 
 
@@ -1298,15 +1363,20 @@ async def search_image(req: ImageSearchRequest):
         )
         embed_ms = (time.perf_counter() - t0) * 1000
         t1 = time.perf_counter()
-        hits = knn_search(es, idx, qv, k=50, num_candidates=100)
+        trace: dict = {}
+        hits = knn_search(es, idx, qv, k=SEARCH_DEPTH, num_candidates=SEARCH_CANDIDATES, trace=trace)
         search_ms = (time.perf_counter() - t1) * 1000
     except Exception as e:
         raise HTTPException(500, f"Image search failed: {e}") from e
+    cards = _hits_payload(hits, k=req.k, pick=req.pick)
+    query = {"type": "image", "base64_chars": len(req.image_b64), "embedding": _embedding_info(embed_ms)}
     return {
-        "hits": _hits_payload(hits, k=req.k, pick=req.pick),
+        "hits": cards,
         "embed_ms": embed_ms,
         "search_ms": search_ms,
         "qid": _remember_qvec(qv),
+        "has_more": len(hits) >= SEARCH_DEPTH,
+        "debug": _search_debug(idx, trace, hits, cards, search_ms, query),
     }
 
 
@@ -1315,18 +1385,25 @@ async def search(req: SearchRequest):
     idx = _index_for(req.index)
     try:
         t0 = time.perf_counter()
-        [qv] = jina.embed([req.query], task="retrieval.query", config=_cfg)
+        qv, cached = _embed_query_text(req.query)
         embed_ms = (time.perf_counter() - t0) * 1000
         t1 = time.perf_counter()
-        hits = knn_search(es, idx, qv, k=50, num_candidates=100)
+        trace: dict = {}
+        hits = knn_search(es, idx, qv, k=SEARCH_DEPTH, num_candidates=SEARCH_CANDIDATES, trace=trace)
         search_ms = (time.perf_counter() - t1) * 1000
     except Exception as e:
         raise HTTPException(500, f"Search failed: {e}") from e
+    cards = _hits_payload(hits, k=req.k, pick=req.pick)
+    query = {
+        "type": "text", "text": req.query, "embedding": {**_embedding_info(embed_ms), "from_cache": cached},
+    }
     return {
-        "hits": _hits_payload(hits, k=req.k, pick=req.pick),
+        "hits": cards,
         "embed_ms": embed_ms,
         "search_ms": search_ms,
         "qid": _remember_qvec(qv),
+        "has_more": len(hits) >= SEARCH_DEPTH,
+        "debug": _search_debug(idx, trace, hits, cards, search_ms, query),
     }
 
 
@@ -1452,6 +1529,52 @@ async def stats():
     return {"dims": DIMS, "sizes": list(PROJECTION_SIZES), "heap": _jvm_heap(), "indexes": indexes}
 
 
+class MoreRequest(BaseModel):
+    qid: str
+    clip_ids: list[str]  # clips already fetched for this query
+    exclude_chunk: Optional[str] = None  # noqa: UP045
+    k: int = MAX_CARDS
+    index: str = DEFAULT_VARIANT
+    pick: Pick = "best"
+
+
+@app.post("/api/search_more")
+async def search_more(req: MoreRequest):
+    """The next clips of a search: the same query, leaving out the clips already fetched.
+
+    Elasticsearch cannot ``search_after`` a kNN search, and a page of chunks would repeat the
+    clips already shown anyway. A ``must_not`` filter on those clips is applied while the graph
+    is searched, so each call returns the next ``SEARCH_DEPTH`` nearest chunks of *other* clips.
+    The query vector comes from the cache: no embedding call.
+    """
+    idx = _index_for(req.index)
+    vec = _qvec_cache.get(req.qid)
+    if vec is None:
+        raise HTTPException(410, "query expired — run the search again")
+    try:
+        t0 = time.perf_counter()
+        trace: dict = {}
+        hits = knn_search(
+            es, idx, vec, k=SEARCH_DEPTH, num_candidates=SEARCH_CANDIDATES,
+            must_not_clauses=[{"terms": {"clip_id": req.clip_ids}}], trace=trace,
+        )
+        search_ms = (time.perf_counter() - t0) * 1000
+    except Exception as e:
+        raise HTTPException(500, f"Next results failed: {e}") from e
+    cards = _hits_payload(hits, exclude_id=req.exclude_chunk, k=req.k, pick=req.pick)
+    query = {
+        "type": "next results",
+        "excluded_clips": len(req.clip_ids),
+        "vector": "cached with the query: no embedding call",
+    }
+    return {
+        "hits": cards,
+        "search_ms": search_ms,
+        "has_more": len(hits) >= SEARCH_DEPTH,
+        "debug": _search_debug(idx, trace, hits, cards, search_ms, query),
+    }
+
+
 class ClipMatchesRequest(BaseModel):
     qid: str
     clip_id: str
@@ -1519,6 +1642,56 @@ def _reveal_in_file_manager(path: Path) -> None:
         subprocess.run(["explorer", "/select,", str(path)], check=False)
     else:
         subprocess.run(["xdg-open", str(path.parent)], check=False)
+
+
+_YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+_youtube_known: dict[str, bool] = {}  # video id → still on YouTube (only definite answers are kept)
+
+
+def _on_youtube(video_id: str) -> bool | None:
+    """Whether YouTube still knows this video, from its public oEmbed endpoint (None: could not tell).
+
+    Only the video id is sent. 404 / 400 mean the video is gone or the id is not one;
+    401 and 403 only mean embedding is disabled, so the video does exist.
+    """
+    if video_id in _youtube_known:
+        return _youtube_known[video_id]
+    try:
+        r = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+            timeout=5,
+        )
+    except requests.RequestException:
+        return None
+    if r.status_code in (200, 401, 403):
+        found = True
+    elif r.status_code in (400, 404):
+        found = False
+    else:
+        return None
+    _youtube_known[video_id] = found
+    return found
+
+
+def _youtube_url(chunk_id: str, clip_stem: str) -> str | None:
+    """Watch URL at the chunk's start, when the source file is named after a live YouTube video."""
+    if not _YOUTUBE_ID.fullmatch(clip_stem) or not _on_youtube(clip_stem):
+        return None
+    start = 0
+    for entry in _snapshot.values():
+        meta = entry["chunk_meta"].get(chunk_id)
+        if meta:
+            start = int(meta["start_sec"])
+            break
+    return f"https://www.youtube.com/watch?v={clip_stem}&t={start}s"
+
+
+@app.get("/api/source_link/{chunk_id}")
+def source_link(chunk_id: str):
+    """Where the chunk's source can be watched online: ``{"url": ...}``, or null when it is only local."""
+    source = Path(_locate_chunk(chunk_id)[1])
+    return {"url": _youtube_url(chunk_id, source.stem)}
 
 
 @app.post("/api/reveal/{chunk_id}")

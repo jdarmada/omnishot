@@ -213,6 +213,13 @@ def bulk_index(es: Elasticsearch, name: str, docs: Iterable[ChunkDoc], chunk_siz
     return success
 
 
+def abbreviate_vector(vector: list[float], keep: int = 6) -> list:
+    """First values of a vector and a note on how many are left out: readable in a debug view."""
+    if len(vector) <= keep:
+        return list(vector)
+    return [*(round(x, 5) for x in vector[:keep]), f"… {len(vector) - keep} more values"]
+
+
 def knn_search(
     es: Elasticsearch,
     index: str,
@@ -220,21 +227,53 @@ def knn_search(
     k: int = 10,
     num_candidates: int = 100,
     filter_clauses: list | None = None,
+    must_not_clauses: list | None = None,
+    trace: dict | None = None,
+    trace_hits: int = 10,
 ) -> list[dict]:
+    """Nearest chunks of ``query_vector``, best first.
+
+    When ``trace`` is given it receives the search as sent to Elasticsearch (``request``, with the
+    vector abbreviated) and as answered (``response``, limited to ``trace_hits`` hits).
+    """
     knn: dict = {
         "field": "embedding",
         "query_vector": query_vector,
         "k": k,
         "num_candidates": num_candidates,
     }
-    if filter_clauses:
-        knn["filter"] = {"bool": {"filter": filter_clauses}}
+    if filter_clauses or must_not_clauses:
+        # The filter is applied while the graph is searched, so k results come back even when it is selective.
+        knn["filter"] = {
+            "bool": {
+                **({"filter": filter_clauses} if filter_clauses else {}),
+                **({"must_not": must_not_clauses} if must_not_clauses else {}),
+            }
+        }
     res = es.search(
         index=index,
         knn=knn,
         size=k,
         source_excludes=["embedding"],
     )
+    if trace is not None:
+        all_hits = res["hits"]["hits"]
+        trace["request"] = {
+            "index": index,
+            "knn": {**knn, "query_vector": abbreviate_vector(query_vector)},
+            "size": k,
+            "_source": {"excludes": ["embedding"]},
+        }
+        trace["response"] = {
+            "took": res.get("took"),
+            "timed_out": res.get("timed_out"),
+            "hits": {
+                "total": res["hits"].get("total"),
+                "max_score": res["hits"].get("max_score"),
+                "hits": all_hits[:trace_hits],
+            },
+            **({"omitted_hits": len(all_hits) - trace_hits} if len(all_hits) > trace_hits else {}),
+        }
     return [
         {**hit["_source"], "_score": hit["_score"]} for hit in res["hits"]["hits"]
     ]

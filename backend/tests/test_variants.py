@@ -7,6 +7,14 @@ from backend.lib.index_elastic import VARIANTS, create_index, get_variant, index
 client = TestClient(app_module.app)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_text_vectors():
+    """Query vectors are cached by text: a vector faked by one test must not leak into the next."""
+    app_module._text_vec_cache.clear()
+    yield
+    app_module._text_vec_cache.clear()
+
+
 def _entry(clip: str, n: int) -> dict:
     ids = [f"{clip}__scene__{i:03d}" for i in range(n)]
     return {
@@ -279,3 +287,191 @@ def test_a_failing_index_does_not_stop_the_other_three(monkeypatch):
     assert app_module.variant_status["bbq"]["state"].startswith("error")
     assert app_module.variant_status["hnsw"]["state"] == "ready"
 
+
+def test_expected_chunks_estimates_the_clips_not_yet_seen():
+    snap = {"a.mp4": _entry("a", 10), "b.mp4": _entry("b", 20), "c.mp4": {**_entry("c", 3), "incomplete": True}}
+    assert app_module._expected_chunks(snap, 3) == 33  # everything is known
+    assert app_module._expected_chunks(snap, 7) == 33 + 4 * 15  # 4 unseen clips at the complete clips' average
+    assert app_module._expected_chunks({}, 5) == 0  # nothing to extrapolate from
+    assert app_module._expected_chunks({"c.mp4": snap["c.mp4"]}, 5) == 3  # only partial clips: no estimate
+
+
+class _Reply:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+def _source_link_setup(monkeypatch, stem, replies):
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["url"])
+        reply = replies[len(calls) - 1] if len(calls) <= len(replies) else replies[-1]
+        if isinstance(reply, Exception):
+            raise reply
+        return _Reply(reply)
+
+    cid = f"{stem}__003__01"
+    entry = _entry(stem, 1)
+    entry["chunk_meta"] = {cid: {**next(iter(entry["chunk_meta"].values())), "start_sec": 12.7}}
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    monkeypatch.setattr(app_module, "_youtube_known", {})
+    monkeypatch.setattr(app_module, "_chunk_lookup", {cid: (f"/chunks/{cid}.mp4", f"/library/sports/{stem}.mp4")})
+    monkeypatch.setattr(app_module, "_snapshot", {f"sports/{stem}.mp4": entry})
+    return cid, calls
+
+
+def test_source_link_opens_a_live_youtube_video_at_the_chunk_start(monkeypatch):
+    cid, calls = _source_link_setup(monkeypatch, "pzynLgMWqKI", [200])
+    assert client.get(f"/api/source_link/{cid}").json() == {"url": "https://www.youtube.com/watch?v=pzynLgMWqKI&t=12s"}
+    assert calls == ["https://www.youtube.com/watch?v=pzynLgMWqKI"]  # nothing but the id leaves the machine
+    client.get(f"/api/source_link/{cid}")
+    assert len(calls) == 1  # a definite answer is remembered
+
+
+@pytest.mark.parametrize("status", [404, 400])
+def test_source_link_is_null_when_youtube_no_longer_has_the_video(monkeypatch, status):
+    cid, _ = _source_link_setup(monkeypatch, "pzynLgMWqKI", [status])
+    assert client.get(f"/api/source_link/{cid}").json() == {"url": None}
+
+
+def test_source_link_still_links_a_video_that_only_forbids_embedding(monkeypatch):
+    cid, _ = _source_link_setup(monkeypatch, "pzynLgMWqKI", [401])
+    assert client.get(f"/api/source_link/{cid}").json()["url"].startswith("https://www.youtube.com/watch?v=")
+
+
+def test_source_link_skips_files_that_are_not_named_like_a_youtube_id(monkeypatch):
+    cid, calls = _source_link_setup(monkeypatch, "holiday_2019", [200])
+    assert client.get(f"/api/source_link/{cid}").json() == {"url": None}
+    assert calls == []  # no request at all
+
+
+def test_source_link_falls_back_when_youtube_cannot_be_reached_and_asks_again_later(monkeypatch):
+    import requests
+
+    cid, calls = _source_link_setup(monkeypatch, "pzynLgMWqKI", [requests.ConnectionError(), 200])
+    assert client.get(f"/api/source_link/{cid}").json() == {"url": None}
+    assert client.get(f"/api/source_link/{cid}").json()["url"].endswith("&t=12s")  # the failure was not cached
+    assert len(calls) == 2
+
+
+class _SearchES:
+    def __init__(self, n_hits):
+        self.hits = [
+            {"_index": "broll-flat", "_id": f"c{i}", "_score": 1.0 - i / 100,
+             "_source": {"chunk_id": f"c{i}", "clip_id": "x"}}
+            for i in range(n_hits)
+        ]
+        self.sent = None
+
+    def search(self, **kwargs):
+        self.sent = kwargs
+        total = {"value": len(self.hits)}
+        return {"took": 3, "timed_out": False, "hits": {"total": total, "max_score": 1.0, "hits": self.hits}}
+
+
+def test_knn_trace_abbreviates_the_vector_and_cuts_the_hits():
+    from backend.lib.index_elastic import knn_search
+
+    es_ = _SearchES(25)
+    trace: dict = {}
+    hits = knn_search(es_, "broll-flat", [0.1234567] * 1024, k=200, num_candidates=400, trace=trace)
+    assert len(hits) == 25 and "embedding" not in hits[0]
+    assert es_.sent["knn"]["query_vector"] == [0.1234567] * 1024  # what is really sent is whole
+    shown = trace["request"]["knn"]["query_vector"]
+    assert shown[:6] == [0.12346] * 6 and shown[6] == "… 1018 more values"
+    assert (trace["request"]["knn"]["k"], trace["request"]["knn"]["num_candidates"]) == (200, 400)
+    assert trace["response"]["took"] == 3 and len(trace["response"]["hits"]["hits"]) == 10
+    assert trace["response"]["omitted_hits"] == 15
+
+
+def test_search_looks_deep_and_returns_a_debug_trace(monkeypatch):
+    es_ = _SearchES(0)
+    es_.hits = [
+        {"_index": "i", "_id": f"c{i}", "_score": 1.0 - i / 100,
+         "_source": {"chunk_id": f"c{i}", "clip_id": f"clip{i % 7}", "start_sec": i, "end_sec": i + 1, "duration": 1.0}}
+        for i in range(60)
+    ]
+    monkeypatch.setattr(app_module, "es", es_)
+    monkeypatch.setattr(app_module, "jina", type("J", (), {"embed": lambda *a, **k: [[0.5] * 1024]})())
+    r = client.post("/api/search", json={"query": "ski", "index": "bbq"}).json()
+    assert es_.sent["knn"]["k"] == app_module.SEARCH_DEPTH == 200 and es_.sent["knn"]["num_candidates"] == 400
+    assert len(r["hits"]) == 7  # one card per clip among the chunks found
+    d = r["debug"]
+    assert (d["chunks_found"], d["clips_shown"], d["index"]) == (60, 7, "broll-bbq")
+    assert d["query"]["text"] == "ski" and d["query"]["embedding"]["task"] == "retrieval.query"
+    assert d["elasticsearch"]["request"]["knn"]["query_vector"][-1].startswith("…")
+    assert len(d["elasticsearch"]["response"]["hits"]["hits"]) == 10
+
+
+def test_a_long_result_list_is_capped_at_max_cards(monkeypatch):
+    hits = [{"chunk_id": f"c{i}", "clip_id": f"clip{i}", "_score": 1.0, "start_sec": 0, "end_sec": 1, "duration": 1.0}
+            for i in range(80)]
+    assert len(app_module._hits_payload(hits)) == app_module.MAX_CARDS == 30
+
+
+def test_a_repeated_text_query_reuses_its_vector_instead_of_calling_jina_again(monkeypatch):
+    calls = []
+
+    def embed(inputs, **kwargs):
+        calls.append(inputs)
+        return [[0.1] * 1024]
+
+    monkeypatch.setattr(app_module, "jina", type("J", (), {"embed": staticmethod(embed)})())
+    monkeypatch.setattr(app_module, "_text_vec_cache", app_module.OrderedDict())
+    monkeypatch.setattr(app_module, "es", _SearchES(0))
+    first = client.post("/api/search", json={"query": "ski", "index": "bbq"}).json()
+    again = client.post("/api/search", json={"query": "ski", "index": "hnsw"}).json()  # another index, same vector
+    client.post("/api/search", json={"query": "snow", "index": "bbq"})
+    assert calls == [["ski"], ["snow"]]
+    assert first["debug"]["query"]["embedding"]["from_cache"] is False
+    assert again["debug"]["query"]["embedding"]["from_cache"] is True and again["embed_ms"] < 5
+
+
+def test_the_text_vector_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr(app_module, "_TEXT_VEC_MAX", 2)
+    monkeypatch.setattr(app_module, "_text_vec_cache", app_module.OrderedDict())
+    monkeypatch.setattr(app_module, "jina", type("J", (), {"embed": staticmethod(lambda i, **k: [[0.0]])})())
+    for word in ("a", "b", "c"):
+        app_module._embed_query_text(word)
+    assert list(app_module._text_vec_cache) == ["b", "c"]
+
+
+def _chunk_hits(clips, per_clip):
+    return [
+        {"_index": "i", "_id": f"{c}__{j}", "_score": 1.0,
+         "_source": {"chunk_id": f"{c}__{j}", "clip_id": c, "start_sec": j, "end_sec": j + 1, "duration": 1.0}}
+        for c in clips for j in range(per_clip)
+    ]
+
+
+def test_next_results_exclude_the_clips_already_fetched_while_the_graph_is_searched(monkeypatch):
+    es_ = _SearchES(0)
+    es_.hits = _chunk_hits(["c", "d", "e"], 2)
+    monkeypatch.setattr(app_module, "es", es_)
+    monkeypatch.setitem(app_module._qvec_cache, "q1", [0.5] * 1024)
+    r = client.post("/api/search_more", json={"qid": "q1", "clip_ids": ["a", "b"], "index": "bbq"}).json()
+    assert es_.sent["knn"]["filter"] == {"bool": {"must_not": [{"terms": {"clip_id": ["a", "b"]}}]}}
+    assert es_.sent["knn"]["query_vector"] == [0.5] * 1024  # the vector cached with the query: no embedding
+    assert [h["clip_id"] for h in r["hits"]] == ["c", "d", "e"]
+    assert r["has_more"] is False  # fewer chunks than the depth: the end of the list
+    assert r["debug"]["query"]["excluded_clips"] == 2
+
+
+def test_next_results_say_when_more_may_exist_and_when_the_query_expired(monkeypatch):
+    es_ = _SearchES(0)
+    es_.hits = _chunk_hits([f"c{i}" for i in range(4)], 1)
+    monkeypatch.setattr(app_module, "es", es_)
+    monkeypatch.setattr(app_module, "SEARCH_DEPTH", 4)
+    monkeypatch.setitem(app_module._qvec_cache, "q1", [0.5])
+    assert client.post("/api/search_more", json={"qid": "q1", "clip_ids": []}).json()["has_more"] is True
+    assert client.post("/api/search_more", json={"qid": "gone", "clip_ids": []}).status_code == 410
+
+
+def test_filters_combine_in_the_knn_clause():
+    from backend.lib.index_elastic import knn_search
+
+    es_ = _SearchES(0)
+    knn_search(es_, "i", [0.1], filter_clauses=[{"term": {"clip_id": "a"}}], must_not_clauses=[{"term": {"x": 1}}])
+    expected = {"filter": [{"term": {"clip_id": "a"}}], "must_not": [{"term": {"x": 1}}]}
+    assert es_.sent["knn"]["filter"] == {"bool": expected}
