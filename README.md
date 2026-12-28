@@ -450,6 +450,42 @@ previous manifest entry intact.
 Candidate document IDs are recorded as pending before indexing, so retries and
 library removals can also clean up partially committed requests.
 
+### Ingestion pipeline
+
+Clips flow through three stages, each on its own thread(s):
+
+```
+scanner ─▶ chunker (1 thread) ─▶ embedding pool (3 threads) ─▶ indexer (1 thread)
+           scenes + ffmpeg        proxy + Jina, one chunk        4 indexes, bulk of 100
+```
+
+The chunker works on the next clip while the current one embeds (it never gets more
+than one clip ahead, which bounds disk use); a chunk that fails goes back to the end
+of the pool's queue; a finished clip is recorded in the manifest and the indexer sends
+it to the four indexes, one clip at a time. `EMBED_WORKERS` (default 3) sets the number
+of parallel Jina requests: lower it if you hit rate limits (HTTP 429, retried with the
+server's `Retry-After`). `CHUNK_LOOKAHEAD` (default 1) and `BULK_SIZE` (default 100) tune
+the other two. Switching the library cancels the work in flight.
+
+### Live monitor
+
+`./start.sh` shows a live panel above the backend's warnings: a library bar (one step per
+video, 80 at most), then one block per pool, with one line per thread:
+
+```
+EMBED    ▕███▏ 3/3   queue ███████░░░ 27 chunks · 2.4 chunks/s ⚠️
+  embed-1 ▶ pzynLgMWqKI.mp4 · scene 12/40 · chunk 3/5                         1.2s
+  embed-3 ⏸ pzynLgMWqKI.mp4 · scene 9/40 · chunk 2/2 · retry 2/3 in 4s (429)  3.0s
+INDEXER  ▕░▏ 0/1   queue ░░░░░░░░░░ 0 clips
+  indexer 💤 last: tJf9dQhYc3Q.mp4  flat ✓ hnsw ✓ bbq ✓ diskbbq ✓  12s ago
+```
+
+`▶` is working (green), `⏸` waiting before a retry (yellow), `💤` idle, `❌` error (red). The
+glyph carries the meaning, so the panel stays readable with `NO_COLOR=1`. The queue bar is
+scaled on the longest queue seen since it was last empty, which shows which stage is the
+bottleneck. Below come the current video's bars and its chunk map. The same data is served
+by `GET /api/progress` (`pools`).
+
 ### Ingestion logs
 
 The interface shows one compact summary per successfully indexed video: shot

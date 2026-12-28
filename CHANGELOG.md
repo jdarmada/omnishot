@@ -13,6 +13,13 @@ All notable changes to this project are documented here. The format follows
   split in halves) instead of at most three; the chunking version is now
   `scene-windows-v2`, so existing libraries are re-embedded. Detected scenes
   are cached per source file
+- **Threaded ingestion pipeline**: one chunker thread (scenes and chunks, one clip
+  ahead of the embedding one), a pool of embedding workers (`EMBED_WORKERS`,
+  default 3) and a single indexer thread that sends each finished clip to the four
+  indexes in bulks of 100 (`BULK_SIZE`). The Jina client keeps one HTTP session per
+  thread and honours `Retry-After` on 429. The monitor shows one line per thread,
+  grouped by pool (CHUNKER, EMBED, INDEXER), with each pool's busy threads, queue
+  and throughput; `/api/progress` serves the same data under `pools`
 - **One folder per clip, one file per embedding**: `chunks/<clip>/` holds the
   chunk videos, the scene cache and one JSON vector per chunk, each written
   atomically as soon as Jina answers, so a stopped run resumes where it was.
