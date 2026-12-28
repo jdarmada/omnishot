@@ -53,8 +53,7 @@ def test_clip_key_changes_with_content(tmp_path: Path):
     assert key1 != key2
 
 
-@pytest.mark.parametrize("failure", ["embed", "index"])
-def test_incomplete_ingest_keeps_clip_queued(monkeypatch, tmp_path, failure, caplog):
+def test_incomplete_embedding_keeps_clip_queued(monkeypatch, tmp_path, caplog):
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"source")
     chunk = SimpleNamespace(
@@ -63,29 +62,68 @@ def test_incomplete_ingest_keeps_clip_queued(monkeypatch, tmp_path, failure, cap
     )
     monkeypatch.setattr(app_module, "chunk_video", lambda *args: [chunk])
     monkeypatch.setattr(app_module, "_embed_cache", {})
-    monkeypatch.setattr(app_module, "_save_embed_cache", lambda: None)
     monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
 
     def proxy(path):
-        if failure == "embed":
-            raise RuntimeError("temporary failure")
-        return {"video": "proxy"}
+        raise RuntimeError("temporary failure")
 
     monkeypatch.setattr(app_module, "make_video_input", proxy)
-    monkeypatch.setattr(app_module, "jina", SimpleNamespace(embed=lambda *args, **kwargs: [[1.0]]))
-    monkeypatch.setattr(app_module, "bulk_index", lambda *args: 0)
+    monkeypatch.setattr(app_module, "CHUNK_RETRY_DELAY", 0)
     manifest = {}
     with caplog.at_level("DEBUG", logger="omnishot"):
-        app_module._ingest_clip(clip, tmp_path, manifest)
-    assert " · indexed" not in caplog.text
-    assert " · searchable" not in caplog.text
-    if failure == "embed":
-        assert "Shot 01 · full · 00:00.000 → 00:03.000 · 3s · embedding failed · retry pending" in caplog.text
-    if failure == "embed":
-        assert manifest == {}
-    else:
-        assert manifest[clip.name]["chunking_version"] == f"{app_module.CHUNKING_VERSION}:pending"
-        assert manifest[clip.name]["chunk_ids"] == [chunk.chunk_id]
+        pending = app_module._ingest_clip(clip, tmp_path, manifest)
+    assert pending == 1
+    assert " · embedded" not in caplog.text
+    assert "[1/1] ⚠️  chunk 1/1 of scene 1/1 failed" in caplog.text
+    assert "attempt 1/3), requeued" in caplog.text
+    assert "attempt 3/3), left pending" in caplog.text
+    assert manifest == {}
+
+
+def test_failed_chunk_is_requeued_and_embedded_chunks_are_kept(monkeypatch, tmp_path, caplog):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"source")
+    chunks = [
+        SimpleNamespace(
+            chunk_id=f"w{i}", clip_id="clip", path=tmp_path / f"{i}.mp4",
+            start_sec=i * 3, end_sec=i * 3 + 3, duration=3, strategy=app_module.CHUNKING_VERSION,
+            scene_index=0, scene_end_sec=9, position=position,
+        )
+        for i, position in enumerate(["start", "middle", "end"])
+    ]
+    monkeypatch.setattr(app_module, "chunk_video", lambda *args: chunks)
+    monkeypatch.setattr(app_module, "_embed_cache", {})
+    monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
+    monkeypatch.setattr(app_module, "CHUNK_RETRY_DELAY", 0)
+    calls: list[str] = []
+    failing = {"w1"}  # w1 fails on every call
+
+    def proxy(path):
+        calls.append(path.name)
+        if path.name == "1.mp4" and "w1" in failing:
+            raise RuntimeError("500")
+        return {"video": path.name}
+
+    monkeypatch.setattr(app_module, "make_video_input", proxy)
+    monkeypatch.setattr(app_module, "jina", SimpleNamespace(embed=lambda *a, **k: [[1.0]]))
+    manifest = {}
+    with caplog.at_level("INFO", logger="omnishot"):
+        assert app_module._ingest_clip(clip, tmp_path, manifest) == 1
+    # The failed chunk went back to the end of the queue, after the others.
+    assert calls == ["0.mp4", "1.mp4", "2.mp4", "1.mp4", "1.mp4"]
+    entry = manifest["clip.mp4"]
+    assert entry["chunk_ids"] == ["w0", "w2"]  # embedded chunks are indexed anyway
+    assert entry["incomplete"] is True
+    assert entry["pending_paths"] == [str(tmp_path / "1.mp4")]
+    assert "[1/3] Embedded chunk 1/3 of scene 1/1" in caplog.text
+
+    # Next pass: only the missing chunk is sent to Jina, and the flag goes away.
+    failing.clear()
+    calls.clear()
+    assert app_module._ingest_clip(clip, tmp_path, manifest) == 0
+    assert calls == ["1.mp4"]
+    assert manifest["clip.mp4"]["chunk_ids"] == ["w0", "w1", "w2"]
+    assert "incomplete" not in manifest["clip.mp4"]
 
 
 @pytest.mark.parametrize("level", ["INFO", "DEBUG"])
@@ -104,19 +142,65 @@ def test_ingest_summary_and_debug_steps(monkeypatch, tmp_path, caplog, level):
     ]
     monkeypatch.setattr(app_module, "chunk_video", lambda *args: chunks)
     monkeypatch.setattr(app_module, "_embed_cache", {chunks[0].chunk_id: [1.0]})
-    monkeypatch.setattr(app_module, "_save_embed_cache", lambda: None)
     monkeypatch.setattr(app_module, "_save_manifest", lambda manifest: None)
     monkeypatch.setattr(app_module, "make_video_input", lambda path: {"video": "proxy"})
     monkeypatch.setattr(app_module, "jina", SimpleNamespace(embed=lambda *args, **kwargs: [[1.0]]))
-    monkeypatch.setattr(app_module, "bulk_index", lambda *args: len(chunks))
-    monkeypatch.setattr(app_module, "es", SimpleNamespace(indices=SimpleNamespace(refresh=lambda **kwargs: None)))
     messages = []
     monkeypatch.setattr(app_module, "log_event", messages.append)
+    manifest = {}
     with caplog.at_level(level, logger="omnishot"):
-        app_module._ingest_clip(clip, tmp_path, {})
+        app_module._ingest_clip(clip, tmp_path, manifest)
     assert messages == [
-        "ski.mp4 → 2 shots · 3 windows · full: 1 · start: 1 · middle: 0 · end: 1 · indexed: 7s · searchable"
+        "ski.mp4 → 2 shots · 3 windows · full: 1 · start: 1 · middle: 0 · end: 1 · indexed: 7s · embedded"
     ]
+    entry = manifest["ski.mp4"]
+    assert entry["chunk_ids"] == ["window-0", "window-1", "window-2"]
+    assert entry["chunk_meta"]["window-1"]["start_sec"] == 2
     debug_text = "\n".join(record.getMessage() for record in caplog.records if record.levelname == "DEBUG")
-    for detail in ("proxy ready", "embedding ready", "embedding cached", " · indexed"):
+    for detail in ("proxy ready", "embedding ready", "already embedded (cache)", " · embedded"):
         assert (detail in debug_text) == (level == "DEBUG")
+
+
+def test_embeddings_survive_a_process_stop_mid_clip(monkeypatch, tmp_path):
+    from backend.lib.embed_store import EmbedStore
+
+    clip = tmp_path / "ski.mp4"
+    clip.write_bytes(b"source")
+    chunks = [
+        SimpleNamespace(
+            chunk_id=f"ski__000__{i:02d}", clip_id="ski", path=tmp_path / f"{i}.mp4", start_sec=i,
+            end_sec=i + 1, duration=1, strategy=app_module.CHUNKING_VERSION, scene_index=0,
+            scene_end_sec=4, position="full",
+        )
+        for i in range(4)
+    ]
+    store = EmbedStore(tmp_path / "chunks")
+    monkeypatch.setattr(app_module, "chunk_video", lambda *a: chunks)
+    monkeypatch.setattr(app_module, "_embed_cache", store)
+    monkeypatch.setattr(app_module, "_save_manifest", lambda m: None)
+    monkeypatch.setattr(app_module, "make_video_input", lambda p: {"video": p.name})
+
+    def embed(inputs, **kwargs):
+        if inputs[0]["video"] == "2.mp4":
+            raise KeyboardInterrupt  # Ctrl+C in the middle of the clip
+        return [[float(inputs[0]["video"][0])]]
+
+    monkeypatch.setattr(app_module, "jina", SimpleNamespace(embed=embed))
+    with pytest.raises(KeyboardInterrupt):
+        app_module._ingest_clip(clip, tmp_path, {})
+
+    # Each vector was written as soon as Jina answered: a restart finds them.
+    fresh = EmbedStore(tmp_path / "chunks")
+    assert [cid in fresh for cid in (c.chunk_id for c in chunks)] == [True, True, False, False]
+    assert fresh["ski__000__01"] == [1.0]
+    assert sorted(p.name for p in (tmp_path / "chunks" / "ski").iterdir()) == [
+        "ski__000__00.json", "ski__000__01.json",
+    ]  # no temp file left behind
+
+    # The next pass only sends the missing chunks to Jina.
+    sent = []
+    monkeypatch.setattr(
+        app_module, "jina", SimpleNamespace(embed=lambda inputs, **kw: sent.append(inputs[0]["video"]) or [[9.0]])
+    )
+    assert app_module._ingest_clip(clip, tmp_path, {}) == 0
+    assert sent == ["2.mp4", "3.mp4"]
