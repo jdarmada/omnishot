@@ -1,9 +1,17 @@
 services:
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.4.3
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ES_VERSION}
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
+      # 30-day trial license, needed by bbq_disk (DiskBBQ). Only applied when the
+      # cluster is created: an existing es-data volume keeps its current license.
+      - xpack.license.self_generated.type=trial
+      # Dev-friendly disk watermarks, so a nearly full Docker disk doesn't leave
+      # the indices unassigned. Don't use these values in production.
+      - cluster.routing.allocation.disk.watermark.low=93%
+      - cluster.routing.allocation.disk.watermark.high=95%
+      - cluster.routing.allocation.disk.watermark.flood_stage=97%
       - ES_JAVA_OPTS=-Xms1g -Xmx1g
     ports:
       - "127.0.0.1:9200:9200"
@@ -24,6 +32,7 @@ services:
       - ES_URL=http://elasticsearch:9200
       - WATCH_DIR=/data/clips
       - CHUNKS_DIR=/data/chunks
+      - OMNISHOT_LOG_LEVEL=${OMNISHOT_LOG_LEVEL:-INFO}
     volumes:
       - ./clips:/data/clips
       - ./chunks:/data/chunks

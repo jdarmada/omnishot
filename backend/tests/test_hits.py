@@ -73,3 +73,16 @@ def test_payload_shape():
         "uploaded_at": None,
         "more_matches": 0,
     }
+
+
+def test_pick_start_uses_earliest_matching_scene_but_keeps_best_rank():
+    hits = [
+        {"chunk_id": "a2", "clip_id": "a", "start_sec": 8.0, "end_sec": 11.0, "duration": 3.0, "_score": 0.9},
+        {"chunk_id": "b1", "clip_id": "b", "start_sec": 0.0, "end_sec": 3.0, "duration": 3.0, "_score": 0.8},
+        {"chunk_id": "a1", "clip_id": "a", "start_sec": 0.0, "end_sec": 3.0, "duration": 3.0, "_score": 0.7},
+    ]
+    best = _hits_payload(hits, pick="best")
+    start = _hits_payload(hits, pick="start")
+    assert [h["chunk_id"] for h in best] == ["a2", "b1"]
+    assert [h["chunk_id"] for h in start] == ["a1", "b1"]  # clip a still ranks first
+    assert start[0]["more_matches"] == 1

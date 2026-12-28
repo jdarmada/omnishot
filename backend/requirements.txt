@@ -3,10 +3,11 @@ elasticsearch>=9.4.1
 requests>=2.32.0
 python-dotenv>=1.2.2
 tqdm>=4.66.0
+rich>=13.7.0  # live terminal monitor (scripts/monitor.py)
 
 # Video processing
 scenedetect[opencv]>=0.6.4
-yt-dlp>=2024.3.10
+yt-dlp[default]>=2024.3.10
 
 # API server
 fastapi>=0.139.2
