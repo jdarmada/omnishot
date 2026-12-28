@@ -14,6 +14,12 @@
     <div class="wrap">
       <h1 id="logo" title="Home">omnishot</h1>
 
+      <nav class="nav">
+        <button type="button" class="navbtn active" data-view="search">Search</button>
+        <button type="button" class="navbtn" data-view="stats">Stats</button>
+      </nav>
+
+      <div id="search-view">
       <div class="library" id="library">
         <div class="library-row">
           <div class="library-path">
@@ -47,6 +53,14 @@
           Image
         </button>
         <button class="go" id="go" type="button">Find</button>
+        <button class="image" id="compare-btn" type="button" title="Run this search on all four indexes">
+          Compare
+        </button>
+      </div>
+      <div class="pickrow" role="radiogroup" aria-label="Scene shown per clip">
+        <span>Per clip show</span>
+        <button type="button" class="pick" data-pick="best">Best score</button>
+        <button type="button" class="pick" data-pick="start">Scene start</button>
       </div>
       <div class="querychip" id="querychip">
         <img id="qimg" alt="reference image" />
@@ -62,17 +76,11 @@
         <button type="button" class="log-toggle" id="log-toggle">log ▾</button>
       </div>
 
-      <div class="progress" id="progress" hidden>
-        <div class="progress-head">
-          <span class="progress-label" id="p-label">indexing…</span>
-          <span class="progress-count" id="p-count"></span>
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill" id="p-fill"></div>
-        </div>
-      </div>
+      <div class="indexes" id="indexes" role="radiogroup" aria-label="Search index"></div>
 
       <div class="events" id="events" hidden></div>
+
+      <div class="compare" id="compare" hidden></div>
 
       <div class="grid-header" id="grid-header" hidden>Latest additions</div>
       <div class="grid" id="grid"></div>
@@ -83,6 +91,9 @@
           describe the shot you need.
         </div>
       </div>
+      </div>
+
+      <div id="stats-view" hidden></div>
     </div>
     <div class="modal" id="player-modal" hidden>
       <div class="modal-inner">

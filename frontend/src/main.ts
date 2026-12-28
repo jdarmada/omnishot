@@ -1,14 +1,24 @@
 import "./style.css";
 import {
+  compareIndexes,
   fetchClipMatches,
   fetchRecent,
+  fetchStats,
   fetchStatus,
+  getPick,
+  getSelectedIndex,
   pickAndSetLibrary,
   revealClip,
   searchImage,
   searchSimilar,
   searchText,
+  setPick,
+  setSelectedIndex,
+  type CompareResponse,
   type Hit,
+  type IndexStatus,
+  type SceneMode,
+  type StatsResponse,
 } from "./api";
 
 const $ = <T extends HTMLElement>(id: string) => {
@@ -28,10 +38,11 @@ const gridHeader = $("grid-header");
 const empty = $("empty");
 const eventsEl = $("events");
 const logToggle = $<HTMLButtonElement>("log-toggle");
-const progressEl = $("progress");
-const pLabel = $("p-label");
-const pCount = $("p-count");
-const pFill = $("p-fill");
+const indexesEl = $("indexes");
+const compareBtn = $<HTMLButtonElement>("compare-btn");
+const compareEl = $("compare");
+const searchView = $("search-view");
+const statsView = $("stats-view");
 const queryChip = $("querychip");
 const qImg = $<HTMLImageElement>("qimg");
 const searchRow = $("searchrow");
@@ -46,6 +57,9 @@ let mode: "recent" | "search" = "recent";
 let lastChunks = -1;
 let logOpen = false;
 let lastQid: string | null = null;
+// Last search latency per index, so the cards can be compared side by side.
+const lastSearchMs: Record<string, number> = {};
+let lastIndexes: IndexStatus[] = [];
 
 const EMPTY_DEFAULT = "Link a folder of footage to get started.";
 const EMPTY_DEFAULT_HINT =
@@ -119,6 +133,7 @@ function setEmptyMessage(title: string, hint?: string): void {
 }
 
 function render(hits: Hit[], emptyMessage = "No matches. Try different words."): void {
+  hideCompare();
   if (!hits.length) {
     setEmptyMessage(emptyMessage, mode === "recent" ? EMPTY_DEFAULT_HINT : undefined);
     return;
@@ -184,19 +199,318 @@ async function loadRecent(): Promise<void> {
   }
 }
 
-function updateProgress(
-  state: string,
-  current: string | null,
-  done: number,
-  total: number
-): void {
-  const processing = state === "processing" && total > 0;
-  progressEl.hidden = !processing;
-  if (!processing) return;
-  pLabel.textContent = `indexing ${current ?? "…"}`;
-  pCount.textContent = `${Math.min(done + 1, total)} of ${total}`;
-  const pct = Math.min(((done + 0.5) / total) * 100, 98);
-  pFill.style.width = `${pct.toFixed(1)}%`;
+function formatBytes(n: number | null): string {
+  if (n === null) return "–";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function indexCard(id: string): HTMLButtonElement {
+  let card = indexesEl.querySelector<HTMLButtonElement>(`[data-index="${id}"]`);
+  if (!card) {
+    card = document.createElement("button");
+    card.type = "button";
+    card.className = "index-card";
+    card.dataset.index = id;
+    card.setAttribute("role", "radio");
+    card.innerHTML = `
+      <div class="index-head"><strong></strong><span class="index-state"></span></div>
+      <div class="index-desc"></div>
+      <div class="progress-track"><div class="progress-fill"></div></div>
+      <div class="index-meta"></div>
+      <div class="index-lat"></div>`;
+    card.addEventListener("click", () => selectIndex(id));
+    indexesEl.appendChild(card);
+  }
+  return card;
+}
+
+// Cards are created once and updated in place so the bars animate smoothly.
+function renderIndexes(indexes: IndexStatus[]): void {
+  lastIndexes = indexes;
+  const selected = getSelectedIndex();
+  for (const ix of indexes) {
+    const card = indexCard(ix.id);
+    const total = ix.chunks_total;
+    const pct = total > 0 ? Math.min((ix.chunks_done / total) * 100, 100) : 0;
+    const busy = ix.state === "indexing";
+    const done = ix.state === "ready" && ix.chunks_done >= total;
+    card.classList.toggle("selected", ix.id === selected);
+    card.classList.toggle("done", done);
+    card.setAttribute("aria-checked", String(ix.id === selected));
+    card.querySelector("strong")!.textContent = ix.label;
+    const state = card.querySelector<HTMLElement>(".index-state")!;
+    state.textContent = busy ? `indexing ${ix.current ?? ""}` : ix.state;
+    state.classList.toggle("busy", busy);
+    card.querySelector(".index-desc")!.textContent = ix.description;
+    card.querySelector<HTMLElement>(".progress-fill")!.style.width = `${pct.toFixed(1)}%`;
+    card.querySelector(".index-meta")!.textContent =
+      `${ix.chunks_done}/${total} chunks · build ${ix.build_s.toFixed(1)}s · ${formatBytes(ix.size_bytes)}`;
+    const ms = lastSearchMs[ix.id];
+    card.querySelector(".index-lat")!.textContent =
+      ms === undefined ? "" : `last search ${ms.toFixed(1)}ms`;
+  }
+}
+
+// Replay the current search after the index or the per-clip pick changed.
+function replay(): void {
+  if (!compareEl.hidden) void runCompare();
+  else if (mode === "search") {
+    if (imageB64) void findByImage();
+    else void dispatchFromLocation();
+  }
+}
+
+function selectIndex(id: string): void {
+  if (id === getSelectedIndex()) return;
+  setSelectedIndex(id);
+  renderIndexes(lastIndexes);
+  if (compareEl.hidden) replay();
+}
+
+function renderPick(): void {
+  document.querySelectorAll<HTMLButtonElement>(".pick").forEach((b) => {
+    const on = b.dataset.pick === getPick();
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", String(on));
+  });
+}
+
+document.querySelectorAll<HTMLButtonElement>(".pick").forEach((b) => {
+  b.addEventListener("click", () => {
+    const p = b.dataset.pick as SceneMode;
+    if (p === getPick()) return;
+    setPick(p);
+    renderPick();
+    replay();
+  });
+});
+renderPick();
+
+function hideCompare(): void {
+  compareEl.hidden = true;
+  grid.hidden = false;
+}
+
+// ---------------------------------------------------------------- compare
+
+function renderCompare(data: CompareResponse, label: string): void {
+  const baseline = new Set(data.indexes.find((i) => i.id === "flat")?.chunk_ids ?? []);
+  const hitsById = new Map<string, Hit>();
+  compareEl.innerHTML = `
+    <div class="compare-head">
+      <span>${label} · same query on every index · median of ${data.runs} runs after warm-up · embed ${data.embed_ms.toFixed(0)}ms</span>
+      <button type="button" class="folder" id="compare-close">Back to results</button>
+    </div>
+    <div class="compare-cols">
+      ${data.indexes
+        .map((ix) => {
+          data.indexes.forEach((i) => i.hits.forEach((h) => hitsById.set(h.chunk_id, h)));
+          const recall = ix.recall === null ? "–" : `${Math.round(ix.recall * 100)}%`;
+          if (ix.error || ix.search_ms === null) {
+            return `
+        <div class="compare-col">
+          <div class="compare-title">${ix.label}</div>
+          <div class="compare-stat">unavailable: ${(ix.error ?? "").replace(/</g, "&lt;")}</div>
+        </div>`;
+          }
+          return `
+        <div class="compare-col">
+          <div class="compare-title">${ix.label}</div>
+          <div class="compare-stat"><b>${ix.search_ms.toFixed(1)}ms</b> search</div>
+          <div class="compare-stat"><b>${recall}</b> recall@${data.k} vs brute force</div>
+          ${ix.hits
+            .slice(0, 4)
+            .map(
+              (h) => `
+            <div class="compare-hit ${baseline.has(h.chunk_id) ? "" : "miss"}" title="${baseline.has(h.chunk_id) ? "" : "not in the exact top results"}">
+              <video src="/api/clip/${encodeURIComponent(h.chunk_id)}" data-chunk="${h.chunk_id}" muted loop playsinline preload="metadata"></video>
+              <span class="timecode">${h.clip_id} · <b>${tc(h.start_sec)}</b></span>
+            </div>`
+            )
+            .join("")}
+        </div>`;
+        })
+        .join("")}
+    </div>`;
+  wirePreviewVideos(compareEl, hitsById);
+  $("compare-close").addEventListener("click", hideCompare);
+}
+
+async function runCompare(): Promise<void> {
+  const query = qInput.value.trim();
+  if (!imageB64 && !query) return;
+  compareBtn.disabled = true;
+  compareBtn.textContent = "…";
+  try {
+    const data = await compareIndexes(imageB64 ? { image_b64: imageB64 } : { query });
+    empty.style.display = "none";
+    gridHeader.hidden = true;
+    grid.hidden = true;
+    compareEl.hidden = false;
+    renderCompare(data, imageB64 ? "image query" : `“${query}”`);
+    lastQid = null;
+    latEl.textContent = "";
+  } catch (e) {
+    alert(`Compare failed: ${(e as Error).message}`);
+  } finally {
+    compareBtn.disabled = false;
+    compareBtn.textContent = "Compare";
+  }
+}
+
+compareBtn.addEventListener("click", () => void runCompare());
+
+// ------------------------------------------------------------------ stats
+
+const GB = 1024 ** 3;
+let statsBasis: "measured" | "theory" = "measured";
+let statsTimer: number | undefined;
+let lastStats: StatsResponse | null = null;
+
+function bytesLabel(n: number | null | undefined): string {
+  if (n === null || n === undefined) return "–";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let v = n;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v >= 100 || u === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[u]}`;
+}
+
+function durationLabel(s: number | null | undefined): string {
+  if (s === null || s === undefined) return "–";
+  if (s < 90) return `${s.toFixed(1)} s`;
+  if (s < 5400) return `${(s / 60).toFixed(1)} min`;
+  if (s < 172800) return `${(s / 3600).toFixed(1)} h`;
+  return `${(s / 86400).toFixed(1)} days`;
+}
+
+function sizeLabel(n: number): string {
+  return `${n / 1_000_000}M`;
+}
+
+function renderStats(d: StatsResponse): void {
+  lastStats = d;
+  const heap = d.heap
+    ? `${bytesLabel(d.heap.used_bytes)} used of ${bytesLabel(d.heap.max_bytes)}`
+    : "not available on this deployment";
+  const ramMax = Math.max(...d.indexes.map((i) => i.ram_bytes ?? 0), 1);
+  statsView.innerHTML = `
+    <h2>What each index costs</h2>
+    <p class="stats-note">
+      Vectors are memory-mapped: they live in the OS page cache (<b>off-heap RAM</b>),
+      not in the JVM heap. Current JVM heap: <b>${heap}</b>. The heap stays roughly
+      flat as vectors grow, so what you size for is off-heap RAM. Numbers
+      below are ${d.dims}-d float32 vectors.
+    </p>
+    <table class="stats-table">
+      <thead><tr><th>Index</th><th>Vectors</th><th>Disk</th><th>Off-heap RAM needed</th><th></th><th>Build time</th><th>Per 1k vectors</th></tr></thead>
+      <tbody>
+      ${d.indexes
+        .map((i) => {
+          const pct = i.ram_bytes ? (i.ram_bytes / ramMax) * 100 : 0;
+          const per1k = i.built_chunks ? durationLabel((i.build_s / i.built_chunks) * 1000) : "–";
+          return `<tr>
+            <td><b>${i.label}</b><br><span class="muted">${i.type}</span></td>
+            <td>${i.docs ?? "–"}</td>
+            <td>${bytesLabel(i.size_bytes)}</td>
+            <td>${bytesLabel(i.ram_bytes)}${i.graph_estimated ? '<br><span class="muted">graph estimated</span>' : ""}</td>
+            <td class="barcell"><div class="statbar"><div style="width:${pct.toFixed(1)}%"></div></div></td>
+            <td>${durationLabel(i.build_s)}<br><span class="muted">${i.built_chunks} chunks sent</span></td>
+            <td>${per1k}</td></tr>`;
+        })
+        .join("")}
+      </tbody>
+    </table>
+
+    <h2>Projection</h2>
+    <div class="basis">
+      <button type="button" class="pick ${statsBasis === "measured" ? "active" : ""}" data-basis="measured">From this corpus</button>
+      <button type="button" class="pick ${statsBasis === "theory" ? "active" : ""}" data-basis="theory">Elastic formulas</button>
+    </div>
+    <p class="stats-note">${
+      statsBasis === "measured"
+        ? "Per-vector cost observed above, scaled linearly. A small corpus overstates disk (fixed segment overhead) and understates build time (HNSW and DiskBBQ get slower as they grow, merges add cost)."
+        : "Sizing formulas from the Elasticsearch kNN tuning guide (HNSW m=16, 1-bit BBQ, 384 vectors per DiskBBQ cluster). Disk includes the float32 vectors kept for rescoring; build time can't be derived from a formula."
+    }</p>
+    <table class="stats-table">
+      <thead><tr><th rowspan="2">Index</th>${d.sizes
+        .map((n) => `<th colspan="${statsBasis === "measured" ? 3 : 2}" class="grp">${sizeLabel(n)} vectors</th>`)
+        .join("")}</tr>
+      <tr>${d.sizes
+        .map(
+          () =>
+            `<th>Disk</th><th>Off-heap RAM</th>${statsBasis === "measured" ? "<th>Build</th>" : ""}`
+        )
+        .join("")}</tr></thead>
+      <tbody>
+      ${d.indexes
+        .map(
+          (i) => `<tr><td><b>${i.label}</b></td>${d.sizes
+            .map((n) => {
+              const key = String(n);
+              if (statsBasis === "theory") {
+                const t = i.theory[key];
+                return `<td>${bytesLabel(t.disk)}</td><td>${bytesLabel(t.ram)}</td>`;
+              }
+              const m = i.measured[key];
+              return `<td>${bytesLabel(m.disk)}</td><td>${bytesLabel(m.ram)}</td><td>${durationLabel(m.build_s)}</td>`;
+            })
+            .join("")}</tr>`
+        )
+        .join("")}
+      </tbody>
+    </table>
+    <p class="stats-note">
+      Reading it: brute force and HNSW need the full float32 vectors in RAM
+      (${bytesLabel(theoryRam(d, "flat", 100_000_000))} for 100M), BBQ keeps only 1-bit codes and the graph there,
+      and DiskBBQ pages clusters in from disk on demand, so it can run on a
+      fraction of its listed RAM (about ${(theoryRam(d, "flat", 100_000_000) / GB).toFixed(0)} GB → a few tens of GB).
+    </p>`;
+  statsView.querySelectorAll<HTMLButtonElement>("[data-basis]").forEach((b) => {
+    b.addEventListener("click", () => {
+      statsBasis = b.dataset.basis as "measured" | "theory";
+      if (lastStats) renderStats(lastStats);
+    });
+  });
+}
+
+function theoryRam(d: StatsResponse, id: string, n: number): number {
+  return d.indexes.find((i) => i.id === id)?.theory[String(n)].ram ?? 0;
+}
+
+async function refreshStats(): Promise<void> {
+  try {
+    renderStats(await fetchStats());
+  } catch (e) {
+    statsView.innerHTML = `<p class="stats-note">Stats unavailable: ${(e as Error).message}</p>`;
+  }
+}
+
+function showView(view: "search" | "stats"): void {
+  searchView.hidden = view !== "search";
+  statsView.hidden = view !== "stats";
+  document.querySelectorAll<HTMLButtonElement>(".navbtn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view);
+  });
+  window.clearInterval(statsTimer);
+  if (view === "stats") {
+    void refreshStats();
+    statsTimer = window.setInterval(() => void refreshStats(), 5000);
+  }
+}
+
+document.querySelectorAll<HTMLButtonElement>(".navbtn").forEach((b) => {
+  b.addEventListener("click", () => showView(b.dataset.view as "search" | "stats"));
+});
+
+function recordLatency(searchMs: number): void {
+  lastSearchMs[getSelectedIndex()] = searchMs;
+  renderIndexes(lastIndexes);
 }
 
 async function poll(): Promise<void> {
@@ -208,11 +522,11 @@ async function poll(): Promise<void> {
     $("s-chunks").textContent = String(s.chunks);
     $("s-state").innerHTML =
       s.state === "processing"
-        ? `<span class="busy">⚙ indexing</span>`
+        ? `<span class="busy">⚙ embedding ${s.current ?? ""} · ${Math.min(s.queue_done + 1, s.queue_total)} of ${s.queue_total}</span>`
         : s.state === "switching"
           ? `<span class="busy">switching library…</span>`
           : `<span>● ${s.state}</span>`;
-    updateProgress(s.state, s.current, s.queue_done, s.queue_total);
+    renderIndexes(s.indexes);
     eventsEl.innerHTML = (s.events || [])
       .map((e) => `<div>${e.t} · ${e.msg}</div>`)
       .join("");
@@ -267,6 +581,7 @@ async function runTextSearch(query: string, push = true): Promise<void> {
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">embed ${data.embed_ms.toFixed(0)}ms · search ${data.search_ms.toFixed(1)}ms</span>`;
+    recordLatency(data.search_ms);
     render(data.hits);
     if (push) pushUrl(`${location.pathname}?q=${encodeURIComponent(query)}`);
   } catch (e) {
@@ -299,6 +614,7 @@ async function findByImage(): Promise<void> {
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">image query · embed ${data.embed_ms.toFixed(0)}ms · search ${data.search_ms.toFixed(1)}ms</span>`;
+    recordLatency(data.search_ms);
     render(data.hits);
     // Image queries can't be encoded in the URL; just clear stale params.
     history.replaceState(null, "", location.pathname);
@@ -341,6 +657,7 @@ async function similar(chunkId: string, push = true): Promise<void> {
     mode = "search";
     lastQid = data.qid ?? null;
     latEl.innerHTML = `<span class="lat">similar via stored vector · search ${data.search_ms.toFixed(1)}ms · no embedding call</span>`;
+    recordLatency(data.search_ms);
     render(data.hits);
     if (push) pushUrl(`${location.pathname}?similar=${encodeURIComponent(chunkId)}`);
     window.scrollTo({ top: 0, behavior: "smooth" });
